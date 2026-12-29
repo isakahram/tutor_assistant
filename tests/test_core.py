@@ -36,10 +36,11 @@ class TestPaths(unittest.TestCase):
         directory = config.output_dir()
         self.assertTrue(directory.is_dir())
 
-    def test_windows_desktop_is_hardcoded(self) -> None:
-        self.assertEqual(
-            str(config.DESKTOP_WINDIR), r"C:\Users\TREIDCOMPUTERS\Desktop"
-        )
+    def test_desktop_is_resolved_at_runtime(self) -> None:
+        # никаких путей одного конкретного компьютера в коде
+        self.assertFalse(hasattr(config, "DESKTOP_WINDIR"))
+        self.assertIsInstance(config.desktop_dir(), Path)
+        self.assertTrue(str(config.settings_path()).endswith("settings.json"))
 
     def test_model_is_base(self) -> None:
         self.assertEqual(config.MODEL_SIZE, "base")

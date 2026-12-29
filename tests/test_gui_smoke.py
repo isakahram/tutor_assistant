@@ -114,7 +114,7 @@ class _Root(_Widget):
         return None
 
 
-class _Font:
+class _Font:  # noqa: D401 - заглушка шрифта
     def __init__(self, *args, **kwargs):
         self.options = kwargs
 
@@ -125,6 +125,7 @@ def _install_stubs() -> None:
         "CTkFrame", "CTkLabel", "CTkButton", "CTkTextbox", "CTkEntry",
         "CTkProgressBar", "CTkComboBox", "CTkOptionMenu", "CTkCheckBox",
         "CTkSegmentedButton", "CTkScrollableFrame", "CTkSlider", "CTkSwitch",
+        "CTkToplevel",
     ):
         setattr(ctk, name, type(name, (_Widget,), {}))
     ctk.CTk = _Root
@@ -146,11 +147,13 @@ def _install_stubs() -> None:
 
     filedialog = types.ModuleType("tkinter.filedialog")
     filedialog.askdirectory = lambda **kwargs: ""
+    filedialog.asksaveasfilename = lambda **kwargs: ""
     tk.filedialog = filedialog
 
     messagebox = types.ModuleType("tkinter.messagebox")
     messagebox.showerror = lambda *a, **k: None
     messagebox.showinfo = lambda *a, **k: None
+    messagebox.showwarning = lambda *a, **k: None
     messagebox.askyesno = lambda *a, **k: True
     tk.messagebox = messagebox
 
@@ -163,6 +166,7 @@ def _install_stubs() -> None:
 _install_stubs()
 
 import tutor_transcript.gui as gui  # noqa: E402
+from tutor_transcript.settings import Settings  # noqa: E402
 from tutor_transcript.capture import RecordingResult  # noqa: E402
 from tutor_transcript.devices import LOOPBACK, MIC  # noqa: E402
 from tutor_transcript.transcriber import Progress  # noqa: E402
@@ -241,10 +245,18 @@ class BaseGuiTest(unittest.TestCase):
         self.out = Path(self.tmp.name) / "desktop"
         self.out.mkdir()
 
-        self._orig = (gui.RecordingController, gui.Transcriber, gui.output_dir)
+        self._orig = (gui.RecordingController, gui.Transcriber, gui.output_dir,
+                      gui.load_settings, gui.save_settings)
         gui.RecordingController = _FakeController
         gui.Transcriber = _FakeTranscriber
         gui.output_dir = lambda: self.out
+        # настройки — в памяти: без чтения/записи реального settings.json,
+        # шаблонный движок — без сети и без языковой модели
+        self.settings = Settings(backend="stub", student_name="Егор",
+                                 student_grade="11", student_subject="Математика",
+                                 student_topic="Стереометрия", student_date="28.12.2026")
+        gui.load_settings = lambda *a, **k: self.settings
+        gui.save_settings = lambda settings, *a, **k: None
         _FakeTranscriber.calls = []
         _FakeTranscriber.fail_with = None
 
@@ -253,7 +265,8 @@ class BaseGuiTest(unittest.TestCase):
         self.app._prepare = lambda: None
 
     def tearDown(self) -> None:
-        gui.RecordingController, gui.Transcriber, gui.output_dir = self._orig
+        (gui.RecordingController, gui.Transcriber, gui.output_dir,
+         gui.load_settings, gui.save_settings) = self._orig
         try:
             self.app._closing = True
             self.app.destroy()
@@ -282,10 +295,11 @@ class BaseGuiTest(unittest.TestCase):
 class TestUiStructure(BaseGuiTest):
     """Интерфейс должен содержать только то, что просил пользователь."""
 
-    def test_only_three_buttons_and_no_extra_widgets(self) -> None:
-        self.assertTrue(hasattr(self.app, "start_button"))
-        self.assertTrue(hasattr(self.app, "pause_button"))
-        self.assertTrue(hasattr(self.app, "transcribe_button"))
+    def test_controls_and_results_present(self) -> None:
+        for name in ("start_button", "pause_button", "stop_button",
+                     "notes_button", "report_button", "status_label"):
+            self.assertTrue(hasattr(self.app, name), name)
+        self.assertFalse(hasattr(self.app, "transcribe_button"))
         for unwanted in ("mode_switch", "mic_level", "system_level",
                          "model_menu", "path_entry", "refresh_button",
                          "choose_dir_button", "keep_audio_check",
@@ -296,15 +310,19 @@ class TestUiStructure(BaseGuiTest):
     def test_buttons_names(self) -> None:
         self.assertIn("Старт", self.app.start_button.options["text"])
         self.assertIn("Пауза", self.app.pause_button.options["text"])
-        self.assertIn("Расшифровка", self.app.transcribe_button.options["text"])
+        self.assertIn("Стоп", self.app.stop_button.options["text"])
+        self.assertIn("конспект", self.app.notes_button.options["text"])
+        self.assertIn("отчёт", self.app.report_button.options["text"])
 
     def test_initial_state(self) -> None:
         self.assertEqual(self.app.start_button.cget("state"), "normal")
         self.assertEqual(self.app.pause_button.cget("state"), "disabled")
-        self.assertEqual(self.app.transcribe_button.cget("state"), "disabled")
+        self.assertEqual(self.app.stop_button.cget("state"), "disabled")
+        self.assertEqual(self.app.notes_button.cget("state"), "disabled")
+        self.assertEqual(self.app.report_button.cget("state"), "disabled")
 
     def test_states_toggle(self) -> None:
-        for state in ("recording", "paused", "stopping", "transcribing", "idle"):
+        for state in ("recording", "paused", "stopping", "processing", "idle"):
             self.app._set_state(state)
         self.assertEqual(self.app.start_button.cget("state"), "normal")
 
@@ -313,8 +331,8 @@ class TestScenario(BaseGuiTest):
     def test_start_pause_resume(self) -> None:
         self.app.on_start()
         self.assertTrue(self.app.controller.is_recording)
-        self.assertEqual(self.app.transcribe_button.cget("state"), "normal")
-        self.assertEqual(self.app.status_label.options["text"], "● Идёт запись")
+        self.assertEqual(self.app.stop_button.cget("state"), "normal")
+        self.assertIn("Идёт запись", self.app.status_label.options["text"])
 
         self.app.on_pause()
         self.assertTrue(self.app.controller.is_paused)
@@ -323,28 +341,37 @@ class TestScenario(BaseGuiTest):
 
         self.app.on_pause()
         self.assertFalse(self.app.controller.is_paused)
-        self.assertEqual(self.app.status_label.options["text"], "● Идёт запись")
+        self.assertIn("Идёт запись", self.app.status_label.options["text"])
 
-    def test_transcribe_saves_text_and_removes_wav(self) -> None:
+    def test_stop_runs_whole_pipeline_and_removes_wav(self) -> None:
         self.app.on_start()
         wav = self.app.controller.wav_path
         self.assertTrue(wav.exists())
 
-        self.app.on_transcribe()
-        self.wait_done(lambda: self.app.last_transcript is not None)
+        self.app.on_stop()
+        self.wait_done(lambda: self.app.notes_button.cget("state") == "normal"
+                       and self.app.report_button.cget("state") == "normal")
 
+        # текст расшифровки лежит на рабочем столе
         saved = self.app.last_transcript
         self.assertTrue(saved.exists())
-        self.assertTrue(saved.parent == self.out, "текст должен лечь на рабочий стол")
+        self.assertTrue(saved.parent == self.out)
         content = saved.read_text(encoding="utf-8")
         self.assertIn("проценты", content)
         self.assertIn("Длительность: 00:02:05", content)
 
-        # временный WAV удалён, рядом с текстом ничего лишнего
+        # оба HTML созданы и названы по образцу из промпта
+        self.assertTrue(self.app.last_notes.name.startswith("Конспект_Егор_11_"))
+        self.assertTrue(self.app.last_report.name.startswith("Отчёт_Егор_11_"))
+        self.assertTrue(self.app.last_notes.exists() and self.app.last_report.exists())
+        self.assertIn("Конспект по занятию", self.app.last_notes.read_text(encoding="utf-8"))
+        self.assertIn("Отчёт по уроку", self.app.last_report.read_text(encoding="utf-8"))
+
+        # временный WAV удалён
         self.wait_done(lambda: not wav.exists())
         self.assertEqual(list(self.out.glob("*.wav")), [])
 
-        # интерфейс вернулся в исходное состояние
+        # интерфейс вернулся в исходное состояние, статус «готово»
         self.wait_done(lambda: self.app.start_button.cget("state") == "normal")
         self.assertEqual(self.app.open_button.cget("state"), "normal")
         self.assertIn("Готово", self.app.status_label.options["text"])
@@ -353,10 +380,28 @@ class TestScenario(BaseGuiTest):
         self.assertEqual(_FakeTranscriber.calls[0]["wav"], wav)
         self.assertEqual(_FakeTranscriber.calls[0]["dir"], self.out)
 
+    def test_materials_can_be_disabled(self) -> None:
+        self.settings.generate_materials = False
+        self.app.on_start()
+        self.app.on_stop()
+        self.wait_done(lambda: self.app.start_button.cget("state") == "normal")
+        self.assertIsNotNone(self.app.last_transcript)
+        self.assertIsNone(self.app.last_notes)
+        self.assertEqual(self.app.notes_button.cget("state"), "disabled")
+
+    def test_unreachable_ollama_falls_back_to_template(self) -> None:
+        self.settings.backend = "ollama"
+        self.settings.ollama_url = "http://127.0.0.1:9"  # порт, где никто не слушает
+        self.app.on_start()
+        self.app.on_stop()
+        self.wait_done(lambda: self.app.notes_button.cget("state") == "normal")
+        self.assertTrue(self.app.last_notes.exists())
+        self.assertIn("черновик", self.app.last_notes.read_text(encoding="utf-8"))
+
     def test_transcription_error_keeps_ui_alive(self) -> None:
         _FakeTranscriber.fail_with = "модель не загрузилась"
         self.app.on_start()
-        self.app.on_transcribe()
+        self.app.on_stop()
         self.wait_done(lambda: self.app.start_button.cget("state") == "normal")
         self.assertIn("Не удалось", self.app.status_label.options["text"])
         self.assertIn("модель не загрузилась", self.app.log_box._value)
@@ -365,7 +410,7 @@ class TestScenario(BaseGuiTest):
         _FakeTranscriber.fail_with = "нет интернета"
         self.app.on_start()
         wav = self.app.controller.wav_path
-        self.app.on_transcribe()
+        self.app.on_stop()
         self.wait_done(lambda: self.app.start_button.cget("state") == "normal")
         self.assertTrue(wav.exists(), "при ошибке запись нельзя удалять")
         self.assertIsNone(self.app.last_transcript)
@@ -379,16 +424,36 @@ class TestScenario(BaseGuiTest):
 
         gui.RecordingController = _Empty
         self.app.on_start()
-        self.app.on_transcribe()
+        self.app.on_stop()
         self.wait_done(lambda: self.app.start_button.cget("state") == "normal")
         self.assertEqual(_FakeTranscriber.calls, [])
         self.assertIsNone(self.app.last_transcript)
+        self.assertIsNone(self.app.last_notes)
 
     def test_close_stops_recording(self) -> None:
         self.app.on_start()
         self.app._on_close()
         self.assertTrue(self.app._closing)
         self.assertFalse(self.app.controller.is_recording)
+
+
+class TestSettingsForm(unittest.TestCase):
+    def test_form_values_are_copied(self) -> None:
+        base = Settings()
+        form = {"student_name": "  Егор ", "student_grade": "11",
+                "student_subject": "Информатика", "student_topic": "Графы",
+                "student_date": "", "backend": "Только шаблон (без языковой модели)",
+                "ollama_model": "", "deepseek_api_key": "", "generate_materials": True}
+        new = gui.settings_from_form(base, form)
+        self.assertEqual(new.student_name, "Егор")
+        self.assertEqual(new.student_subject, "Информатика")
+        self.assertEqual(new.backend, "stub")
+        self.assertEqual(new.ollama_model, base.ollama_model)  # пустое — не затираем
+
+    def test_unknown_backend_keeps_old(self) -> None:
+        base = Settings(backend="ollama")
+        new = gui.settings_from_form(base, {"backend": "что-то"})
+        self.assertEqual(new.backend, "ollama")
 
 
 if __name__ == "__main__":

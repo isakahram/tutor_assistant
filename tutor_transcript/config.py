@@ -1,9 +1,7 @@
 """Пути, константы и журнал работы.
 
-Настроек больше нет: программа делает ровно одну вещь — пишет системный звук
-вместе с микрофоном и распознаёт запись моделью ``base`` настолько быстро,
-насколько позволяет компьютер. Все параметры — константы в этом файле,
-их можно поправить прямо в коде.
+Константы распознавания — здесь; пользовательские настройки (ученик, движок
+генерации) лежат в settings.json (см. :mod:`tutor_transcript.settings`).
 """
 
 from __future__ import annotations
@@ -18,8 +16,9 @@ APP_NAME = "TutorTranscript"
 APP_TITLE = "Расшифровка занятий"
 APP_SUBTITLE = "Запись звука занятия → текст"
 
-#: Папка сохранения расшифровок — рабочий стол (Windows).
-DESKTOP_WINDIR = Path(r"C:\Users\TREIDCOMPUTERS\Desktop")
+#: Папка результатов (конспект, отчёт, расшифровка) — рабочий стол.
+#: Реальный путь определяется во время работы (см. :func:`desktop_dir`),
+#: поэтому программа работает на любом компьютере, в том числе с OneDrive.
 
 #: Модель распознавания. ``base`` — требование скорости; менять не нужно.
 MODEL_SIZE = "base"
@@ -62,23 +61,55 @@ def app_data_dir() -> Path:
     return path
 
 
-def output_dir() -> Path:
-    """Куда сохранять расшифровки: рабочий стол, а если его нет — домой.
+def settings_path() -> Path:
+    """Файл настроек: ``%APPDATA%\\TutorTranscript\\settings.json``."""
+    return app_data_dir() / "settings.json"
 
-    На Windows это всегда ``C:\\Users\\TREIDCOMPUTERS\\Desktop`` (создаётся,
-    если его почему-то нет). На других системах берётся «Рабочий стол»
-    текущего пользователя, чтобы программу можно было запустить и проверить
-    не только на вашем компьютере.
+
+def desktop_dir() -> Path:
+    """Реальный путь к рабочему столу текущего пользователя (Windows).
+
+    Сначала спрашиваем у Windows (учитывает перенос на OneDrive), затем
+    ``%USERPROFILE%\\Desktop``. На других системах — ``~/Desktop``.
     """
     if sys.platform == "win32":
-        desktop = DESKTOP_WINDIR
-    else:
-        home = Path.home()
-        desktop = home / "Desktop"
-        if not desktop.is_dir():
-            desktop = home / "Рабочий стол"
-        if not desktop.is_dir():
-            desktop = home
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [("data", ctypes.c_byte * 16)]
+
+            # FOLDERID_Desktop = {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
+            folder_id = _GUID()
+            folder_id.data = (ctypes.c_byte * 16)(
+                0x3A, 0xCC, 0xBF, 0xB4, 0x2C, 0xDB, 0x4C, 0x42,
+                0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41)
+            path_ptr = ctypes.c_wchar_p()
+            shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+            ole32 = ctypes.windll.ole32  # type: ignore[attr-defined]
+            result = shell32.SHGetKnownFolderPath(
+                ctypes.byref(folder_id), 0, None, ctypes.byref(path_ptr))
+            if result == 0 and path_ptr.value:
+                path = Path(path_ptr.value)
+                ole32.CoTaskMemFree(path_ptr)
+                return path
+        except Exception:  # noqa: BLE001 - переходим к запасному варианту
+            pass
+        return Path(os.environ.get("USERPROFILE") or Path.home()) / "Desktop"
+    home = Path.home()
+    desktop = home / "Desktop"
+    if not desktop.is_dir():
+        desktop = home / "Рабочий стол"
+    return desktop
+
+
+def output_dir() -> Path:
+    """Куда сохранять расшифровку и HTML: рабочий стол.
+
+    Если рабочего стола нет и его нельзя создать — используется домашняя папка.
+    """
+    desktop = desktop_dir()
     try:
         desktop.mkdir(parents=True, exist_ok=True)
         return desktop
