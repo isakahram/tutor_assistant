@@ -60,6 +60,7 @@ MUTED = ("#5A5A5A", "#94A3B8")
 BACKEND_LABELS = {
     "Локально (Ollama, без интернета)": "ollama",
     "DeepSeek (облако, нужен свой ключ)": "deepseek",
+    "GigaChat (облако Сбера, нужен свой ключ)": "gigachat",
     "Только шаблон (без языковой модели)": "stub",
 }
 
@@ -80,6 +81,7 @@ def settings_from_form(base: Settings, form: dict) -> Settings:
         "student_date": str(form.get("student_date", "")).strip(),
         "ollama_model": str(form.get("ollama_model", "")).strip() or base.ollama_model,
         "deepseek_api_key": str(form.get("deepseek_api_key", "")).strip(),
+        "gigachat_auth_key": str(form.get("gigachat_auth_key", "")).strip(),
         "backend": backend if backend in BACKENDS else base.backend,
         "generate_materials": bool(form.get("generate_materials", True)),
     })
@@ -535,6 +537,8 @@ class App(ctk.CTk):
         row("Модель Ollama", "ollama_model", current.ollama_model)
         row("Ключ DeepSeek (необязательно, только для облачного режима)",
             "deepseek_api_key", current.deepseek_api_key, show="•")
+        row("Ключ GigaChat (необязательно, Authorization key из кабинета Сбера)",
+            "gigachat_auth_key", current.gigachat_auth_key, show="•")
 
         def save() -> None:
             form = {key: widget.get() for key, widget in fields.items()}

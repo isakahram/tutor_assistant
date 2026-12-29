@@ -159,6 +159,31 @@ class TestGeneration(unittest.TestCase):
         self.assertIsInstance(backend, gen.DeepSeekBackend)
 
 
+class TestGigaChat(unittest.TestCase):
+    def test_gigachat_without_key_is_not_used(self) -> None:
+        backend = gen.Generator(Settings(backend="gigachat", gigachat_auth_key="")).pick_backend()
+        self.assertIsInstance(backend, gen.OllamaBackend)
+
+    def test_gigachat_with_key_is_used(self) -> None:
+        backend = gen.Generator(Settings(backend="gigachat", gigachat_auth_key="x")).pick_backend()
+        self.assertIsInstance(backend, gen.GigaChatBackend)
+        self.assertEqual(backend.model, "GigaChat")
+
+    def test_gigachat_error_falls_back_to_template(self) -> None:
+        class _Failing(gen.GigaChatBackend):
+            def complete(self, system, user, temperature):
+                raise gen.GenerationError("нет связи с GigaChat")
+
+        class _Gen(gen.Generator):
+            def pick_backend(self):
+                return _Failing("key", "GIGACHAT_API_PERS", "GigaChat")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _Gen(Settings()).generate(TRANSCRIPT, _meta(), Path(tmp))
+            self.assertTrue(result.notes_path.exists())
+            self.assertTrue(any("GigaChat" in w for w in result.warnings))
+
+
 class TestSettingsFile(unittest.TestCase):
     def test_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

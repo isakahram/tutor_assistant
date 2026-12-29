@@ -4,7 +4,8 @@
 
 1. ``ollama`` — локальная языковая модель через Ollama (http://localhost:11434).
    Модель скачивается один раз (см. install_windows.bat / README).
-2. ``deepseek`` — только если пользователь сам вписал API-ключ в настройках.
+2. ``deepseek`` / ``gigachat`` — облачные движки, только если пользователь сам
+   вписал ключ в настройках.
 3. ``template`` — встроенный офлайн-шаблон без языковой модели. Срабатывает,
    если Ollama не запущена: файлы всё равно появляются, но помечаются как
    черновик, и программа явно сообщает об этом.
@@ -20,6 +21,7 @@ import json
 import logging
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import date as date_cls
@@ -136,6 +138,70 @@ class DeepSeekBackend(Backend):
         }
         headers = {"Authorization": f"Bearer {self.api_key}"}
         data = _post_json(f"{self.url}/chat/completions", body, headers, self.timeout)
+        return data["choices"][0]["message"]["content"]
+
+
+class GigaChatBackend(Backend):
+    """Опциональный облачный движок GigaChat (Сбер). Работает только с ключом.
+
+    Ключ (Authorization key из личного кабинета) обменивается на временный
+    access_token, который живёт около 30 минут. Ключ хранится только в
+    settings.json на компьютере пользователя.
+    """
+
+    name = "gigachat"
+    AUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+    CHAT_URL = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
+
+    def __init__(self, auth_key: str, scope: str, model: str, timeout: float = 900.0) -> None:
+        self.auth_key = auth_key.strip()
+        self.scope = scope.strip() or "GIGACHAT_API_PERS"
+        self.model = model.strip() or "GigaChat"
+        self.timeout = timeout
+        self._token: Optional[str] = None
+
+    def _access_token(self) -> str:
+        if self._token:
+            return self._token
+        import uuid
+
+        data = urllib.parse.urlencode({"scope": self.scope}).encode("utf-8")
+        req = urllib.request.Request(
+            self.AUTH_URL, data=data, method="POST",
+            headers={
+                "Authorization": f"Basic {self.auth_key}",
+                "RqUID": str(uuid.uuid4()),
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise GenerationError(
+                f"GigaChat не принял ключ (код {exc.code}) — проверьте ключ и область доступа") from exc
+        except (urllib.error.URLError, OSError) as exc:
+            raise GenerationError(f"нет связи с GigaChat: {exc}") from exc
+        token = payload.get("access_token")
+        if not token:
+            raise GenerationError("GigaChat не вернул токен доступа")
+        self._token = token
+        return token
+
+    def complete(self, system: str, user: str, temperature: float) -> str:
+        if not self.auth_key:
+            raise GenerationError("не задан ключ GigaChat")
+        body = {
+            "model": self.model,
+            "temperature": temperature,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        headers = {"Authorization": f"Bearer {self._access_token()}"}
+        data = _post_json(self.CHAT_URL, body, headers, self.timeout)
         return data["choices"][0]["message"]["content"]
 
 
@@ -288,6 +354,8 @@ class Generator:
         s = self.settings
         if s.backend == "deepseek" and s.deepseek_api_key.strip():
             return DeepSeekBackend(s.deepseek_api_key, s.deepseek_url, s.deepseek_model)
+        if s.backend == "gigachat" and s.gigachat_auth_key.strip():
+            return GigaChatBackend(s.gigachat_auth_key, s.gigachat_scope, s.gigachat_model)
         if s.backend == "stub":
             return _TemplateBackend()
         return OllamaBackend(s.ollama_url, s.ollama_model)

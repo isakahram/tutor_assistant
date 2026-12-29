@@ -24,7 +24,7 @@ from .config import settings_path
 SUBJECTS: list[str] = ["Математика", "Информатика", "Программирование"]
 
 #: Допустимые бэкенды генерации.
-BACKENDS: list[str] = ["ollama", "deepseek", "stub"]
+BACKENDS: list[str] = ["ollama", "deepseek", "gigachat", "stub"]
 
 
 @dataclass
@@ -38,6 +38,9 @@ class Settings:
     deepseek_api_key: str = ""
     deepseek_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-chat"
+    gigachat_auth_key: str = ""     # Authorization key из личного кабинета GigaChat
+    gigachat_scope: str = "GIGACHAT_API_PERS"
+    gigachat_model: str = "GigaChat"
 
     # --- данные ученика/урока (подставляются в промпты) ---
     student_name: str = ""
