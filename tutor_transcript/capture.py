@@ -621,6 +621,7 @@ class RecordingController:
         self._sink_error: Optional[str] = None
         self._source_errors: List[str] = []
         self._overall_peak = 0.0
+        self._source_peaks: Dict[str, float] = {}
         self.wav_path: Optional[Path] = None
 
     # ------------------------------------------------------------------ #
@@ -645,6 +646,19 @@ class RecordingController:
     @property
     def warnings(self) -> List[str]:
         return list(self._warnings)
+
+    def silent_source_warnings(self) -> List[str]:
+        """Говорит, какой источник не дал звука, и какое устройство для него выбрано."""
+        labels = {MIC: "микрофон", LOOPBACK: "звук компьютера (динамики)"}
+        messages = []
+        for key, description in self._sources_info.items():
+            if self._source_peaks.get(key, 0.0) < 0.002:
+                messages.append(
+                    f"{labels.get(key, key)} не дал звука: выбрано «{description}». "
+                    "Проверьте, что это то устройство, через которое идёт звук урока, "
+                    "не выключен ли микрофон в Windows (Параметры → Система → Звук)."
+                )
+        return messages
 
     @property
     def is_too_quiet(self) -> bool:
@@ -737,6 +751,7 @@ class RecordingController:
             self._paused.clear()
             self._sink_error = None
             self._overall_peak = 0.0
+            self._source_peaks = {}
             self._writer = WavWriter(self.wav_path, self.samplerate)
             self._threads = [
                 SourceThread(source, self.blocksize,
@@ -809,6 +824,7 @@ class RecordingController:
                     "уровень звука в записи очень низкий — проверьте микрофон "
                     "и громкость системного звука."
                 )
+            warnings.extend(self.silent_source_warnings())
 
             duration = 0.0
             if self.wav_path is not None and self.wav_path.exists():
@@ -834,6 +850,10 @@ class RecordingController:
     def _on_block(self, key: str, block: np.ndarray) -> None:
         """Колбэк потока-источника: складываем блок в буфер."""
         self.levels.update(key, block)
+        if block.size:
+            peak = float(np.max(np.abs(block)))
+            if peak > self._source_peaks.get(key, 0.0):
+                self._source_peaks[key] = peak
         if self._paused.is_set():
             return  # на паузе звук читается, но не пишется
         ready = self.buffer.push(key, block)
