@@ -1,0 +1,350 @@
+"""Генерация двух HTML-файлов из расшифровки: конспект и отчёт для родителей.
+
+Цепочка выбора движка (всё локально, без ключей по умолчанию):
+
+1. ``ollama`` — локальная языковая модель через Ollama (http://localhost:11434).
+   Модель скачивается один раз (см. install_windows.bat / README).
+2. ``deepseek`` — только если пользователь сам вписал API-ключ в настройках.
+3. ``template`` — встроенный офлайн-шаблон без языковой модели. Срабатывает,
+   если Ollama не запущена: файлы всё равно появляются, но помечаются как
+   черновик, и программа явно сообщает об этом.
+
+Ответ модели проверяется: должен быть HTML, без Markdown-обёртки. Иначе —
+переход на шаблон, чтобы не отдать родителю мусор.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import logging
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import date as date_cls
+from pathlib import Path
+from typing import Callable, Optional
+
+from . import prompts
+from .settings import Settings, sanitize_component
+from .transcriber import unique_path
+
+log = logging.getLogger(__name__)
+
+NOTES_KIND = "notes"
+REPORT_KIND = "report"
+
+
+class GenerationError(RuntimeError):
+    """Ошибка генерации, понятная пользователю."""
+
+
+@dataclass
+class LessonMeta:
+    """Данные ученика и урока, подставляемые в промпты и имена файлов."""
+
+    student: str = ""
+    grade: str = ""
+    subject: str = ""
+    topic: str = ""
+    date: str = ""
+    duration: str = ""
+
+    @classmethod
+    def from_settings(cls, settings: Settings, duration: str = "") -> "LessonMeta":
+        return cls(
+            student=settings.student_name.strip(),
+            grade=settings.student_grade.strip(),
+            subject=settings.student_subject.strip(),
+            topic=settings.student_topic.strip(),
+            date=settings.student_date.strip() or date_cls.today().strftime("%d.%m.%Y"),
+            duration=duration,
+        )
+
+
+@dataclass
+class GeneratedFiles:
+    notes_path: Optional[Path] = None
+    report_path: Optional[Path] = None
+    backend: str = ""                     # какой движок реально сработал
+    warnings: list[str] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+#  Движки
+# --------------------------------------------------------------------------- #
+class Backend:
+    name = "base"
+
+    def complete(self, system: str, user: str, temperature: float) -> str:
+        raise NotImplementedError
+
+
+class OllamaBackend(Backend):
+    name = "ollama"
+
+    def __init__(self, url: str, model: str, timeout: float = 900.0) -> None:
+        self.url = url.rstrip("/")
+        self.model = model
+        self.timeout = timeout
+
+    def is_available(self) -> bool:
+        try:
+            with urllib.request.urlopen(f"{self.url}/api/tags", timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception:  # noqa: BLE001 - любая ошибка = недоступна
+            return False
+        names = {m.get("name", "") for m in data.get("models", [])}
+        base = self.model.split(":")[0]
+        return any(n == self.model or n.split(":")[0] == base for n in names)
+
+    def complete(self, system: str, user: str, temperature: float) -> str:
+        body = {
+            "model": self.model,
+            "stream": False,
+            "options": {"temperature": temperature, "num_ctx": 16384},
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        return _post_json(f"{self.url}/api/chat", body, {}, self.timeout)["message"]["content"]
+
+
+class DeepSeekBackend(Backend):
+    """Опциональный облачный движок. Работает только при наличии ключа."""
+
+    name = "deepseek"
+
+    def __init__(self, api_key: str, url: str, model: str, timeout: float = 900.0) -> None:
+        self.api_key = api_key.strip()
+        self.url = url.rstrip("/")
+        self.model = model
+        self.timeout = timeout
+
+    def complete(self, system: str, user: str, temperature: float) -> str:
+        if not self.api_key:
+            raise GenerationError("не задан API-ключ DeepSeek")
+        body = {
+            "model": self.model,
+            "temperature": temperature,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        data = _post_json(f"{self.url}/chat/completions", body, headers, self.timeout)
+        return data["choices"][0]["message"]["content"]
+
+
+def _post_json(url: str, body: dict, headers: dict, timeout: float) -> dict:
+    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=payload, method="POST",
+        headers={"Content-Type": "application/json; charset=utf-8", **headers},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise GenerationError(f"сервис ответил ошибкой {exc.code}") from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise GenerationError(f"нет связи с сервисом: {exc}") from exc
+    except (ValueError, KeyError, IndexError) as exc:
+        raise GenerationError("сервис вернул неожиданный ответ") from exc
+
+
+# --------------------------------------------------------------------------- #
+#  Проверка и очистка ответа модели
+# --------------------------------------------------------------------------- #
+_FENCE = re.compile(r"^```[a-zA-Z]*\s*\n?|\n?```\s*$", re.MULTILINE)
+
+
+def clean_html(raw: str) -> Optional[str]:
+    """Возвращает HTML без Markdown-обёртки или ``None``, если это не HTML."""
+
+    if not raw:
+        return None
+    text = _FENCE.sub("", raw.strip()).strip()
+    lowered = text.lower()
+    start = lowered.find("<!doctype html")
+    if start == -1:
+        start = lowered.find("<html")
+    if start == -1:
+        return None
+    text = text[start:]
+    if "</html>" not in text.lower():
+        text += "\n</html>"
+    return text
+
+
+# --------------------------------------------------------------------------- #
+#  Офлайн-шаблон (резерв без языковой модели)
+# --------------------------------------------------------------------------- #
+_STYLE = """
+body{margin:0;font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1e1b4b,#7c3aed 45%,#0ea5e9);
+min-height:100vh;color:#1f2937;padding:32px}
+.wrap{max-width:860px;margin:0 auto;background:#fff;border-radius:24px;box-shadow:0 20px 60px rgba(0,0,0,.3);overflow:hidden}
+header{padding:32px;background:linear-gradient(90deg,#7c3aed,#0ea5e9);color:#fff}
+header h1{margin:0 0 8px;font-size:28px}header p{margin:0;opacity:.9}
+section{padding:24px 32px;border-bottom:1px solid #e5e7eb}
+section h2{margin:0 0 12px;color:#6d28d9}
+.card{background:#f5f3ff;border-left:5px solid #7c3aed;padding:12px 16px;border-radius:12px;margin:8px 0}
+.note{background:#fef9c3;border-left-color:#eab308}
+.warn{background:#fee2e2;color:#991b1b;padding:10px 16px;font-size:14px}
+button.dl{position:fixed;top:16px;right:16px;background:#7c3aed;color:#fff;border:0;border-radius:12px;padding:10px 16px;cursor:pointer;font-size:15px}
+"""
+
+_DOWNLOAD_JS = (
+    "(()=>{const b=new Blob([document.documentElement.outerHTML],{type:'text/html'});"
+    "const a=document.createElement('a');a.href=URL.createObjectURL(b);"
+    "a.download=%r;a.click();})()"
+)
+
+
+def _sentences(transcript: str) -> list[str]:
+    parts = re.split(r"(?<=[.!?])\s+|\n+", transcript)
+    return [p.strip() for p in parts if len(p.strip()) > 3]
+
+
+def _page(title: str, body: str, filename: str) -> str:
+    js = _DOWNLOAD_JS % filename
+    return (
+        "<!DOCTYPE html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\">"
+        f"<title>{html.escape(title)}</title>"
+        f"<style>{_STYLE}</style></head><body>"
+        f"<button class=\"dl\" onclick=\"{html.escape(js, quote=True)}\">⬇ Скачать</button>"
+        f"<div class=\"wrap\">{body}</div></body></html>"
+    )
+
+
+def template_notes(transcript: str, meta: LessonMeta, filename: str) -> str:
+    items = "".join(f"<div class=\"card\">{html.escape(s)}</div>" for s in _sentences(transcript)[:80])
+    body = (
+        f"<header><h1>Конспект по занятию</h1>"
+        f"<p>{html.escape(meta.student or 'Ученик')} · {html.escape(meta.grade or '')} · "
+        f"{html.escape(meta.subject)} · {html.escape(meta.topic)} · {html.escape(meta.date)}</p></header>"
+        "<div class=\"warn\">Автоматический черновик без языковой модели. "
+        "Запустите Ollama для полноценного конспекта.</div>"
+        f"<section><h2>Материал занятия</h2>{items or '<p>Текст не распознан.</p>'}</section>"
+    )
+    return _page("Конспект по занятию", body, filename)
+
+
+def template_report(transcript: str, meta: LessonMeta, filename: str) -> str:
+    sents = _sentences(transcript)
+    preview = "".join(f"<div class=\"card\">{html.escape(s)}</div>" for s in sents[:12])
+    body = (
+        f"<header><h1>Отчёт по уроку</h1>"
+        f"<p>{html.escape(meta.student or 'Ученик')} · {html.escape(meta.grade or '')} · "
+        f"{html.escape(meta.subject)} · {html.escape(meta.date)}</p></header>"
+        "<div class=\"warn\">Автоматический черновик без языковой модели. "
+        "Перед отправкой родителю проверьте и дополните текст.</div>"
+        "<section><h2>1. Что изучили и решили</h2>"
+        f"{preview or '<p>Текст не распознан.</p>'}</section>"
+        "<section><h2>2. Зачем это нужно</h2><p>Тема закрепляет базовые навыки и готовит к следующим темам.</p></section>"
+        "<section><h2>3. Как справился ученик</h2><p>Оценка будет дополнена репетитором.</p></section>"
+        "<section><h2>4. Как работал на уроке</h2><p>Оценка будет дополнена репетитором.</p></section>"
+    )
+    return _page("Отчёт по уроку", body, filename)
+
+
+# --------------------------------------------------------------------------- #
+#  Главный класс
+# --------------------------------------------------------------------------- #
+def build_user_text(meta: LessonMeta, transcript: str) -> str:
+    return prompts.build_user_text(meta, transcript, meta.duration)
+
+
+def output_filenames(meta: LessonMeta) -> tuple[str, str]:
+    """Имена файлов по образцу из промпта: ``Конспект_Имя_Класс_Тема_Предмет_Дата.html``."""
+
+    parts = [
+        sanitize_component(meta.student) or "Ученик",
+        sanitize_component(meta.grade),
+        sanitize_component(meta.topic),
+        sanitize_component(meta.subject),
+        sanitize_component(meta.date),
+    ]
+    tail = "_".join(p for p in parts if p)
+    return f"Конспект_{tail}.html", f"Отчёт_{tail}.html"
+
+
+class Generator:
+    """Создаёт конспект и отчёт; сам выбирает доступный движок."""
+
+    def __init__(self, settings: Settings,
+                 on_status: Optional[Callable[[str], None]] = None) -> None:
+        self.settings = settings
+        self._on_status = on_status or (lambda msg: None)
+
+    def _say(self, msg: str) -> None:
+        log.info(msg)
+        self._on_status(msg)
+
+    def pick_backend(self) -> Backend:
+        s = self.settings
+        if s.backend == "deepseek" and s.deepseek_api_key.strip():
+            return DeepSeekBackend(s.deepseek_api_key, s.deepseek_url, s.deepseek_model)
+        if s.backend == "stub":
+            return _TemplateBackend()
+        return OllamaBackend(s.ollama_url, s.ollama_model)
+
+    def generate(self, transcript: str, meta: LessonMeta, out_dir: Path) -> GeneratedFiles:
+        result = GeneratedFiles()
+        if not transcript.strip():
+            raise GenerationError("расшифровка пустая — материалы не создаются")
+
+        backend = self.pick_backend()
+        if isinstance(backend, OllamaBackend) and not backend.is_available():
+            result.warnings.append(
+                f"Ollama не запущена или нет модели «{backend.model}» — "
+                "создан черновик по шаблону.")
+            backend = _TemplateBackend()
+        result.backend = backend.name
+
+        notes_name, report_name = output_filenames(meta)
+        user_text = build_user_text(meta, transcript)
+
+        self._say("Пишу конспект для ученика…")
+        result.notes_path = self._make(
+            backend, NOTES_KIND, self.settings.effective_notes_prompt(),
+            user_text, transcript, meta, out_dir, notes_name, result)
+
+        self._say("Пишу отчёт для родителей…")
+        result.report_path = self._make(
+            backend, REPORT_KIND, self.settings.effective_report_prompt(),
+            user_text, transcript, meta, out_dir, report_name, result)
+        return result
+
+    def _make(self, backend: Backend, kind: str, system: str, user_text: str,
+              transcript: str, meta: LessonMeta, out_dir: Path, filename: str,
+              result: GeneratedFiles) -> Path:
+        html_text: Optional[str] = None
+        if not isinstance(backend, _TemplateBackend):
+            try:
+                raw = backend.complete(system, user_text, self.settings.temperature)
+                html_text = clean_html(raw)
+                if html_text is None:
+                    result.warnings.append(
+                        f"модель вернула не HTML ({kind}) — использован шаблон")
+            except GenerationError as exc:
+                result.warnings.append(f"{kind}: {exc} — использован шаблон")
+        if html_text is None:
+            builder = template_notes if kind == NOTES_KIND else template_report
+            html_text = builder(transcript, meta, filename)
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = unique_path(out_dir, filename)
+        path.write_text(html_text, encoding="utf-8")
+        log.info("сохранён файл: %s", path)
+        return path
+
+
+class _TemplateBackend(Backend):
+    name = "template"
+
+    def complete(self, system: str, user: str, temperature: float) -> str:  # pragma: no cover
+        raise GenerationError("шаблонный режим не использует модель")
