@@ -37,7 +37,7 @@ from .capture import RecordingController, RecordingResult, format_hms
 from .config import APP_TITLE, MODEL_SIZE, output_dir
 from .devices import describe_runtime
 from .generator import GeneratedFiles, Generator, GenerationError, LessonMeta
-from .settings import BACKENDS, SUBJECTS, Settings, load_settings, save_settings
+from .settings import BACKENDS, Settings, load_settings, save_settings
 from .transcriber import Progress, Transcriber, TranscriptionError, free_model
 
 log = logging.getLogger(__name__)
@@ -76,9 +76,6 @@ def settings_from_form(base: Settings, form: dict) -> Settings:
     data.update({
         "student_name": str(form.get("student_name", "")).strip(),
         "student_grade": str(form.get("student_grade", "")).strip(),
-        "student_subject": str(form.get("student_subject", "")).strip() or base.student_subject,
-        "student_topic": str(form.get("student_topic", "")).strip(),
-        "student_date": str(form.get("student_date", "")).strip(),
         "ollama_model": str(form.get("ollama_model", "")).strip() or base.ollama_model,
         "deepseek_api_key": str(form.get("deepseek_api_key", "")).strip(),
         "gigachat_auth_key": str(form.get("gigachat_auth_key", "")).strip(),
@@ -265,9 +262,9 @@ class App(ctk.CTk):
 
     def _refresh_student_label(self) -> None:
         s = self.settings
-        parts = [p for p in (s.student_name, s.student_grade, s.student_subject,
-                             s.student_topic) if p]
-        text = " · ".join(parts) if parts else "Ученик и тема не заданы — откройте «Настройки»"
+        parts = [p for p in (s.student_name, s.student_grade) if p]
+        text = (" · ".join(parts) + " · предмет и тема определяются автоматически"
+                if parts else "Ученик не задан — откройте «Настройки»")
         try:
             self.student_label.configure(text=text)
         except Exception:  # noqa: BLE001
@@ -435,8 +432,9 @@ class App(ctk.CTk):
 
             if saved and settings.generate_materials:
                 try:
-                    meta = LessonMeta.from_settings(
-                        settings, duration=format_hms(result.duration))
+                    meta = LessonMeta.from_lesson(
+                        settings, transcript_text, result.stopped_at,
+                        duration=format_hms(result.duration))
                     generator = Generator(
                         settings,
                         on_status=lambda message: self.events.put(("status", message)))
@@ -503,29 +501,41 @@ class App(ctk.CTk):
         """Окно настроек: данные ученика, бэкенд генерации, ключ DeepSeek."""
         win = ctk.CTkToplevel(self)
         win.title("Настройки")
-        win.geometry("460x640")
+        win.geometry("460x720")
         win.resizable(False, False)
         win.grab_set()
 
         current = self.settings
         fields: dict = {}
 
-        def row(label: str, key: str, value: str, **kwargs):
+        def row(label: str, key: str, value: str, paste: bool = False):
+            """Поле ввода; для ключей — кнопка «Вставить» из буфера обмена."""
             ctk.CTkLabel(win, text=label, anchor="w").pack(fill="x", padx=24, pady=(10, 0))
-            entry = ctk.CTkEntry(win, **kwargs)
+            line = ctk.CTkFrame(win, fg_color="transparent")
+            line.pack(fill="x", padx=24)
+            entry = ctk.CTkEntry(line)
             entry.insert(0, value)
-            entry.pack(fill="x", padx=24)
+            entry.pack(side="left", fill="x", expand=True)
+            if paste:
+                def paste_here(target=entry) -> None:
+                    try:
+                        clip = win.clipboard_get()
+                    except Exception:  # noqa: BLE001 - буфер пуст или недоступен
+                        messagebox.showinfo(
+                            "Буфер обмена пуст",
+                            "Скопируйте ключ и нажмите «Вставить» ещё раз.", parent=win)
+                        return
+                    target.delete(0, "end")
+                    target.insert(0, clip.strip())
+                ctk.CTkButton(line, text="Вставить", width=90,
+                              command=paste_here).pack(side="left", padx=(8, 0))
             fields[key] = entry
 
         row("Имя ученика", "student_name", current.student_name)
         row("Класс", "student_grade", current.student_grade)
-        ctk.CTkLabel(win, text="Предмет", anchor="w").pack(fill="x", padx=24, pady=(10, 0))
-        subject = ctk.CTkComboBox(win, values=SUBJECTS)
-        subject.set(current.student_subject)
-        subject.pack(fill="x", padx=24)
-        fields["student_subject"] = subject
-        row("Тема занятия", "student_topic", current.student_topic)
-        row("Дата урока (пусто = сегодня, ДД.ММ.ГГГГ)", "student_date", current.student_date)
+        ctk.CTkLabel(win, text="Предмет, тема и дата определяются автоматически по занятию.",
+                     font=ctk.CTkFont(size=11), text_color=MUTED, anchor="w").pack(
+            fill="x", padx=24, pady=(10, 0))
 
         ctk.CTkLabel(win, text="Движок генерации", anchor="w").pack(fill="x", padx=24, pady=(10, 0))
         backend_menu = ctk.CTkOptionMenu(win, values=list(BACKEND_LABELS))
@@ -536,9 +546,9 @@ class App(ctk.CTk):
 
         row("Модель Ollama", "ollama_model", current.ollama_model)
         row("Ключ DeepSeek (необязательно, только для облачного режима)",
-            "deepseek_api_key", current.deepseek_api_key, show="•")
+            "deepseek_api_key", current.deepseek_api_key, paste=True)
         row("Ключ GigaChat (необязательно, Authorization key из кабинета Сбера)",
-            "gigachat_auth_key", current.gigachat_auth_key, show="•")
+            "gigachat_auth_key", current.gigachat_auth_key, paste=True)
 
         def save() -> None:
             form = {key: widget.get() for key, widget in fields.items()}

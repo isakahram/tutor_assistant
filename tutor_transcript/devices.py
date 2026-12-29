@@ -87,6 +87,30 @@ def _soundcard_module():
     return soundcard, None
 
 
+def channel_count(value) -> int:
+    """Число каналов из значения soundcard.
+
+    В разных версиях/системах ``channels`` бывает числом (Windows, WASAPI),
+    списком или отсутствовать. Раньше ``len(int)`` падал с ошибкой
+    «object of type 'int' has no len()» и срывал запуск записи.
+    """
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return max(0, value)
+    try:
+        return len(value)
+    except TypeError:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+
 def _default_names(sc) -> tuple:
     """Имена устройств по умолчанию (динамики, микрофон)."""
     speaker = mic = None
@@ -132,7 +156,7 @@ def list_devices() -> List[DeviceInfo]:
             DeviceInfo(
                 key=LOOPBACK,
                 name=str(getattr(mic, "name", "Без имени")),
-                channels=int(len(getattr(mic, "channels", []) or [])),
+                channels=channel_count(getattr(mic, "channels", 0)),
                 is_default=str(getattr(mic, "name", "")) == str(default_speaker),
             )
         )
@@ -152,7 +176,7 @@ def list_devices() -> List[DeviceInfo]:
             DeviceInfo(
                 key=MIC,
                 name=name,
-                channels=int(len(getattr(mic, "channels", []) or [])),
+                channels=channel_count(getattr(mic, "channels", 0)),
                 is_default=name == str(default_mic),
             )
         )
