@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import prompts
+from .prompts import NOTES_REQUIRED, REPORT_REQUIRED
 from .lesson_info import detect_subject, detect_topic, lesson_date
 from .settings import Settings, sanitize_component
 from .transcriber import unique_path
@@ -94,21 +95,33 @@ class OllamaBackend(Backend):
         self.model = model
         self.timeout = timeout
 
-    def is_available(self) -> bool:
+    def check(self) -> str:
+        """Пустая строка — Ollama готова. Иначе — понятная причина по-русски."""
         try:
             with urllib.request.urlopen(f"{self.url}/api/tags", timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-        except Exception:  # noqa: BLE001 - любая ошибка = недоступна
-            return False
-        names = {m.get("name", "") for m in data.get("models", [])}
+        except Exception:  # noqa: BLE001 - любая ошибка = сервер не отвечает
+            return (f"Ollama не отвечает по адресу {self.url}. "
+                    "Запустите программу Ollama (значок в трее) и повторите.")
+        names = [m.get("name", "") for m in data.get("models", [])]
+        if any(n == self.model for n in names):
+            return ""
         base = self.model.split(":")[0]
-        return any(n == self.model or n.split(":")[0] == base for n in names)
+        if any(n.split(":")[0] == base for n in names):
+            return (f"в Ollama есть другая версия модели «{base}», а нужна «{self.model}». "
+                    f"Выполните: ollama pull {self.model}")
+        return (f"модель «{self.model}» не установлена в Ollama. "
+                f"Выполните в командной строке: ollama pull {self.model}")
+
+    def is_available(self) -> bool:
+        return self.check() == ""
 
     def complete(self, system: str, user: str, temperature: float) -> str:
         body = {
             "model": self.model,
             "stream": False,
-            "options": {"temperature": temperature, "num_ctx": 16384},
+            "options": {"temperature": temperature, "num_ctx": 16384,
+                        "num_predict": 8192},
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -295,9 +308,9 @@ def template_notes(transcript: str, meta: LessonMeta, filename: str) -> str:
         f"<header><h1>Конспект по занятию</h1>"
         f"<p>{html.escape(meta.student or 'Ученик')} · {html.escape(meta.grade or '')} · "
         f"{html.escape(meta.subject)} · {html.escape(meta.topic)} · {html.escape(meta.date)}</p></header>"
-        "<div class=\"warn\">Автоматический черновик без языковой модели. "
-        "Запустите Ollama для полноценного конспекта.</div>"
-        f"<section><h2>Материал занятия</h2>{items or '<p>Текст не распознан.</p>'}</section>"
+        "<div class=\"warn\">Черновик: локальная модель не ответила, текст не обработан. "
+        "Этот файл — расшифровка занятия без структуры. Запустите Ollama и создайте материалы заново.</div>"
+        f"<section><h2>Текст занятия (без обработки)</h2>{items or '<p>Текст не распознан.</p>'}</section>"
     )
     return _page("Конспект по занятию", body, filename)
 
@@ -309,13 +322,13 @@ def template_report(transcript: str, meta: LessonMeta, filename: str) -> str:
         f"<header><h1>Отчёт по уроку</h1>"
         f"<p>{html.escape(meta.student or 'Ученик')} · {html.escape(meta.grade or '')} · "
         f"{html.escape(meta.subject)} · {html.escape(meta.date)}</p></header>"
-        "<div class=\"warn\">Автоматический черновик без языковой модели. "
-        "Перед отправкой родителю проверьте и дополните текст.</div>"
-        "<section><h2>1. Что изучили и решили</h2>"
+        "<div class=\"warn\">Черновик: локальная модель не ответила. Разделы ниже заполнит "
+        "репетитор вручную; здесь — текст расшифровки без обработки.</div>"
+        "<section><h2>1. Что изучили / решили</h2>"
         f"{preview or '<p>Текст не распознан.</p>'}</section>"
-        "<section><h2>2. Зачем это нужно</h2><p>Тема закрепляет базовые навыки и готовит к следующим темам.</p></section>"
-        "<section><h2>3. Как справился ученик</h2><p>Оценка будет дополнена репетитором.</p></section>"
-        "<section><h2>4. Как работал на уроке</h2><p>Оценка будет дополнена репетитором.</p></section>"
+        "<section><h2>2. Зачем мы это прошли</h2><p><i>— заполнить вручную —</i></p></section>"
+        "<section><h2>3. Как справился ученик</h2><p><i>— заполнить вручную —</i></p></section>"
+        "<section><h2>4. Как работал на уроке</h2><p><i>— заполнить вручную —</i></p></section>"
     )
     return _page("Отчёт по уроку", body, filename)
 
@@ -369,11 +382,13 @@ class Generator:
             raise GenerationError("расшифровка пустая — материалы не создаются")
 
         backend = self.pick_backend()
-        if isinstance(backend, OllamaBackend) and not backend.is_available():
-            result.warnings.append(
-                f"Ollama не запущена или нет модели «{backend.model}» — "
-                "создан черновик по шаблону.")
-            backend = _TemplateBackend()
+        if isinstance(backend, OllamaBackend):
+            reason = backend.check()
+            if reason:
+                result.warnings.append(
+                    f"Локальная модель недоступна: {reason} "
+                    "Пока создан черновик по шаблону — без обработки текста.")
+                backend = _TemplateBackend()
         result.backend = backend.name
 
         notes_name, report_name = output_filenames(meta)
@@ -395,14 +410,7 @@ class Generator:
               result: GeneratedFiles) -> Path:
         html_text: Optional[str] = None
         if not isinstance(backend, _TemplateBackend):
-            try:
-                raw = backend.complete(system, user_text, self.settings.temperature)
-                html_text = clean_html(raw)
-                if html_text is None:
-                    result.warnings.append(
-                        f"модель вернула не HTML ({kind}) — использован шаблон")
-            except GenerationError as exc:
-                result.warnings.append(f"{kind}: {exc} — использован шаблон")
+            html_text = self._ask_model(backend, kind, system, user_text, result)
         if html_text is None:
             builder = template_notes if kind == NOTES_KIND else template_report
             html_text = builder(transcript, meta, filename)
@@ -412,6 +420,47 @@ class Generator:
         path.write_text(html_text, encoding="utf-8")
         log.info("сохранён файл: %s", path)
         return path
+
+
+    def _ask_model(self, backend: Backend, kind: str, system: str, user_text: str,
+                   result: GeneratedFiles) -> Optional[str]:
+        """Просит модель, проверяет разделы; при нехватке повторяет запрос один раз."""
+        required = REPORT_REQUIRED if kind == REPORT_KIND else NOTES_REQUIRED
+        best: Optional[str] = None
+        missing: list[str] = []
+        for attempt in (1, 2):
+            text = user_text
+            if attempt == 2:
+                hint = ", ".join(f"«{m}»" for m in missing)
+                text += ("\n\nВНИМАНИЕ: в прошлом ответе не хватало разделов: "
+                         f"{hint}. Обязательно добавь их, с этими заголовками.")
+                self._say(f"Дописываю разделы ({kind}): не хватало {len(missing)}…")
+            try:
+                raw = backend.complete(system, text, self.settings.temperature)
+            except GenerationError as exc:
+                result.warnings.append(f"{kind}: {exc} — использован шаблон")
+                return None
+            candidate = clean_html(raw)
+            if candidate is None:
+                missing = list(required)
+                continue
+            best = candidate
+            missing = missing_sections(candidate, required)
+            if not missing:
+                return best
+        if best is not None:
+            result.warnings.append(
+                f"{kind}: модель не добавила разделы {', '.join(missing)} — "
+                "проверьте файл перед отправкой.")
+        else:
+            result.warnings.append(f"{kind}: модель вернула не HTML — использован шаблон")
+        return best
+
+
+def missing_sections(html_text: str, required: tuple) -> list[str]:
+    """Какие из обязательных разделов не найдены в HTML (сравнение без регистра)."""
+    lowered = html_text.lower()
+    return [item for item in required if item.lower() not in lowered]
 
 
 class _TemplateBackend(Backend):

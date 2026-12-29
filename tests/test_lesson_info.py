@@ -46,6 +46,10 @@ class TestLessonInfo(unittest.TestCase):
         self.assertEqual(detect_topic("Тема: квадратные уравнения. Поехали."),
                          "Квадратные уравнения")
 
+    def test_topic_drops_leading_tema_word(self) -> None:
+        text = "Сегодня разберем тему Подобия треугольников. Поехали."
+        self.assertEqual(detect_topic(text), "Подобия треугольников")
+
     def test_topic_default_when_missing(self) -> None:
         self.assertEqual(detect_topic("Привет! До встречи."), DEFAULT_TOPIC)
 

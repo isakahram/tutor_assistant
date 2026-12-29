@@ -101,8 +101,8 @@ class TestGeneration(unittest.TestCase):
 
     def test_bad_model_answer_falls_back_to_template(self) -> None:
         class _Bad(gen.OllamaBackend):
-            def is_available(self) -> bool:
-                return True
+            def check(self) -> str:
+                return ""
 
             def complete(self, system, user, temperature):
                 return "Извините, я не могу это сделать."
@@ -116,11 +116,13 @@ class TestGeneration(unittest.TestCase):
         self.assertTrue(result.notes_path.exists())
 
     def test_model_html_is_saved_as_is(self) -> None:
-        html_text = "<!DOCTYPE html><html><body><h1>Конспект</h1></body></html>"
+        html_text = ("<!DOCTYPE html><html><body><h1>Конспект</h1>"
+                     "<h2>Опорные факты</h2><h2>Разбор задач</h2>"
+                     "<h2>Организационные моменты</h2></body></html>")
 
         class _Good(gen.OllamaBackend):
-            def is_available(self) -> bool:
-                return True
+            def check(self) -> str:
+                return ""
 
             def complete(self, system, user, temperature):
                 return "```html\n" + html_text + "\n```"
@@ -182,6 +184,55 @@ class TestGigaChat(unittest.TestCase):
             result = _Gen(Settings()).generate(TRANSCRIPT, _meta(), Path(tmp))
             self.assertTrue(result.notes_path.exists())
             self.assertTrue(any("GigaChat" in w for w in result.warnings))
+
+
+class TestSectionCheck(unittest.TestCase):
+    REPORT_OK = ("<h2>1. Что изучили / решили</h2><h2>2. Зачем мы это прошли</h2>"
+                 "<h2>3. Как справился ученик</h2><h2>4. Как работал на уроке</h2>")
+
+    def test_all_sections_found(self) -> None:
+        self.assertEqual(gen.missing_sections(self.REPORT_OK, gen.REPORT_REQUIRED), [])
+
+    def test_missing_section_reported(self) -> None:
+        partial = "<h2>1. Что изучили / решили</h2>"
+        missing = gen.missing_sections(partial, gen.REPORT_REQUIRED)
+        self.assertIn("Как работал на уроке", missing)
+        self.assertNotIn("Что изучили", missing)
+
+    def test_incomplete_answer_is_retried_once(self) -> None:
+        from tutor_transcript import prompts
+
+        report_calls = []
+        notes_html = ("<!DOCTYPE html><html><h2>🔑 Опорные факты</h2><h2>🧩 Разбор задач</h2>"
+                      "<h2>📌 Организационные моменты</h2></html>")
+
+        class _Twice(gen.OllamaBackend):
+            def check(self) -> str:
+                return ""
+
+            def complete(self, system, user, temperature):
+                if system != prompts.REPORT_SYSTEM_PROMPT:
+                    return notes_html
+                report_calls.append(user)
+                if len(report_calls) == 1:
+                    return "<!DOCTYPE html><html><h2>1. Что изучили / решили</h2></html>"
+                return "<!DOCTYPE html><html>" + TestSectionCheck.REPORT_OK + "</html>"
+
+        class _Gen(gen.Generator):
+            def pick_backend(self):
+                return _Twice("http://x", "m")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _Gen(Settings()).generate(TRANSCRIPT, _meta(), Path(tmp))
+            report = result.report_path.read_text(encoding="utf-8")
+        self.assertIn("Как работал на уроке", report)
+        self.assertEqual(len(report_calls), 2)
+        self.assertIn("ВНИМАНИЕ", report_calls[1])
+        self.assertFalse(any("разделов" in w for w in result.warnings))
+
+    def test_ollama_reasons_are_human(self) -> None:
+        dead = gen.OllamaBackend("http://127.0.0.1:9", "qwen2.5:7b")
+        self.assertIn("не отвечает", dead.check())
 
 
 class TestSettingsFile(unittest.TestCase):

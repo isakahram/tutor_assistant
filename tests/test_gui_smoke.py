@@ -394,7 +394,7 @@ class TestScenario(BaseGuiTest):
         self.app.on_stop()
         self.wait_done(lambda: self.app.notes_button.cget("state") == "normal")
         self.assertTrue(self.app.last_notes.exists())
-        self.assertIn("черновик", self.app.last_notes.read_text(encoding="utf-8"))
+        self.assertIn("Черновик", self.app.last_notes.read_text(encoding="utf-8"))
 
     def test_transcription_error_keeps_ui_alive(self) -> None:
         _FakeTranscriber.fail_with = "модель не загрузилась"
