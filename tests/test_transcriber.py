@@ -260,3 +260,68 @@ class TestSequentialFallback(unittest.TestCase):
         self.assertNotIn("batch_size", kwargs)
         self.assertNotIn("chunk_length", kwargs)
         self.assertEqual(kwargs["beam_size"], 1)
+
+
+class TestQuietAndSilentAudio(unittest.TestCase):
+    """Регрессия: «речь не распознана» на записи, где голос был тихим или VAD его срезал."""
+
+    def setUp(self) -> None:
+        tr.free_model()
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self) -> None:
+        tr.free_model()
+        sys.modules.pop("faster_whisper", None)
+        self.tmp.cleanup()
+
+    def _wav(self, name: str, amplitude: float) -> Path:
+        path = Path(self.tmp.name) / name
+        writer = WavWriter(path, 16000)
+        rng = np.random.default_rng(1)
+        writer.write((amplitude * rng.standard_normal(32000)).astype(np.float32))
+        writer.close()
+        return path
+
+    def test_silent_recording_gets_clear_message(self) -> None:
+        _install_fake_faster_whisper(_FakeModel())
+        wav = self._wav("silent.wav", 0.0)
+        with self.assertRaises(tr.TranscriptionError) as ctx:
+            tr.Transcriber().transcribe_file(wav)
+        self.assertIn("беззвучная", str(ctx.exception))
+
+    def test_quiet_speech_is_normalized_before_model(self) -> None:
+        model = _FakeModel()
+        _install_fake_faster_whisper(model)
+        wav = self._wav("quiet.wav", 0.01)
+        tr.Transcriber().transcribe_file(wav)
+        peak = float(np.max(np.abs(model.calls[0]["audio"])))
+        self.assertAlmostEqual(peak, tr.TARGET_PEAK, places=2)
+
+    def test_loud_recording_is_not_changed(self) -> None:
+        audio = np.array([0.6, -0.3], dtype=np.float32)
+        np.testing.assert_array_equal(tr.normalize_quiet(audio), audio)
+
+    def test_retries_without_vad_when_empty(self) -> None:
+        class _VadDrops(_FakeModel):
+            def transcribe(self, audio, **kwargs):
+                self.calls.append({"audio": audio, "kwargs": kwargs})
+                if kwargs.get("vad_filter"):
+                    return iter([]), _Info(4.0)   # VAD срезал всю речь
+                return iter([_Segment("Подобие треугольников.", 4.0)]), _Info(4.0)
+
+        model = _VadDrops()
+        _install_fake_faster_whisper(model)
+        text = tr.Transcriber().transcribe_file(self._wav("speech.wav", 0.05))
+        self.assertIn("треугольников", text)
+        self.assertEqual([c["kwargs"]["vad_filter"] for c in model.calls], [True, False])
+
+    def test_still_empty_after_retry_raises_no_speech(self) -> None:
+        class _Nothing(_FakeModel):
+            def transcribe(self, audio, **kwargs):
+                self.calls.append({"audio": audio, "kwargs": kwargs})
+                return iter([]), _Info(4.0)
+
+        _install_fake_faster_whisper(_Nothing())
+        with self.assertRaises(tr.TranscriptionError) as ctx:
+            tr.Transcriber().transcribe_file(self._wav("empty.wav", 0.05))
+        self.assertIn("Речь не распознана", str(ctx.exception))
