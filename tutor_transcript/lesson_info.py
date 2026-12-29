@@ -70,6 +70,7 @@ def detect_topic(transcript: str) -> str:
     if not match:
         return DEFAULT_TOPIC
     topic = re.sub(r"\s+", " ", match.group(1)).strip(" ,;-")
+    topic = re.sub(r"^(?:тему|тема|теме)\s+", "", topic, flags=re.IGNORECASE)
     topic = re.sub(r"\s*\d{1,2}[.:]\d{2}.*$", "", topic).strip()  # отрезаем время
     if not topic:
         return DEFAULT_TOPIC

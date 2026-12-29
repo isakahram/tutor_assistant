@@ -101,8 +101,8 @@ class TestGeneration(unittest.TestCase):
 
     def test_bad_model_answer_falls_back_to_template(self) -> None:
         class _Bad(gen.OllamaBackend):
-            def is_available(self) -> bool:
-                return True
+            def check(self) -> str:
+                return ""
 
             def complete(self, system, user, temperature):
                 return "Извините, я не могу это сделать."
@@ -116,11 +116,13 @@ class TestGeneration(unittest.TestCase):
         self.assertTrue(result.notes_path.exists())
 
     def test_model_html_is_saved_as_is(self) -> None:
-        html_text = "<!DOCTYPE html><html><body><h1>Конспект</h1></body></html>"
+        html_text = ("<!DOCTYPE html><html><body><h1>Конспект</h1>"
+                     "<h2>Опорные факты</h2><h2>Разбор задач</h2>"
+                     "<h2>Организационные моменты</h2></body></html>")
 
         class _Good(gen.OllamaBackend):
-            def is_available(self) -> bool:
-                return True
+            def check(self) -> str:
+                return ""
 
             def complete(self, system, user, temperature):
                 return "```html\n" + html_text + "\n```"
@@ -182,6 +184,96 @@ class TestGigaChat(unittest.TestCase):
             result = _Gen(Settings()).generate(TRANSCRIPT, _meta(), Path(tmp))
             self.assertTrue(result.notes_path.exists())
             self.assertTrue(any("GigaChat" in w for w in result.warnings))
+
+
+class TestSectionCheck(unittest.TestCase):
+    REPORT_OK = ("<h2>1. Что изучили / решили</h2><h2>2. Зачем мы это прошли</h2>"
+                 "<h2>3. Как справился ученик</h2><h2>4. Как работал на уроке</h2>")
+
+    def test_all_sections_found(self) -> None:
+        self.assertEqual(gen.missing_sections(self.REPORT_OK, gen.REPORT_REQUIRED), [])
+
+    def test_missing_section_reported(self) -> None:
+        partial = "<h2>1. Что изучили / решили</h2>"
+        missing = gen.missing_sections(partial, gen.REPORT_REQUIRED)
+        self.assertIn("Как работал на уроке", missing)
+        self.assertNotIn("Что изучили", missing)
+
+    def test_incomplete_answer_is_retried_once(self) -> None:
+        from tutor_transcript import prompts
+
+        report_calls = []
+        notes_html = ("<!DOCTYPE html><html><h2>🔑 Опорные факты</h2><h2>🧩 Разбор задач</h2>"
+                      "<h2>📌 Организационные моменты</h2></html>")
+
+        class _Twice(gen.OllamaBackend):
+            def check(self) -> str:
+                return ""
+
+            def complete(self, system, user, temperature):
+                if system != prompts.REPORT_SYSTEM_PROMPT:
+                    return notes_html
+                report_calls.append(user)
+                if len(report_calls) == 1:
+                    return "<!DOCTYPE html><html><h2>1. Что изучили / решили</h2></html>"
+                return "<!DOCTYPE html><html>" + TestSectionCheck.REPORT_OK + "</html>"
+
+        class _Gen(gen.Generator):
+            def pick_backend(self):
+                return _Twice("http://x", "m")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _Gen(Settings()).generate(TRANSCRIPT, _meta(), Path(tmp))
+            report = result.report_path.read_text(encoding="utf-8")
+        self.assertIn("Как работал на уроке", report)
+        self.assertEqual(len(report_calls), 2)
+        self.assertIn("ВНИМАНИЕ", report_calls[1])
+        self.assertFalse(any("разделов" in w for w in result.warnings))
+
+    def test_ollama_reasons_are_human(self) -> None:
+        dead = gen.OllamaBackend("http://127.0.0.1:9", "qwen2.5:7b")
+        self.assertIn("не отвечает", dead.check())
+
+
+class TestGigaChatCertificate(unittest.TestCase):
+    """GigaChat не должен падать молча: сертификат Минцифры и понятное сообщение."""
+
+    def test_ssl_failure_gives_actionable_message(self) -> None:
+        import ssl
+        import urllib.error
+        from unittest import mock
+
+        error = urllib.error.URLError(
+            ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed"))
+        backend = gen.GigaChatBackend("key", "GIGACHAT_API_PERS", "GigaChat")
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(gen.GenerationError) as ctx:
+                backend.complete("sys", "user", 0.3)
+        self.assertIn("Минцифры", str(ctx.exception))
+        self.assertIn("gigachat_root_ca.crt", str(ctx.exception))
+
+    def test_context_without_ca_file_is_default_and_verifying(self) -> None:
+        import ssl
+
+        context = gen.gigachat_ssl_context(str(Path(tempfile.mkdtemp()) / "none.crt"))
+        self.assertIsInstance(context, ssl.SSLContext)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
+    def test_insecure_option_disables_verification_only_when_set(self) -> None:
+        import ssl
+
+        ctx = gen.gigachat_ssl_context("", insecure=True)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_NONE)
+        self.assertFalse(ctx.check_hostname)
+        strict = gen.gigachat_ssl_context("", insecure=False)
+        self.assertEqual(strict.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_ca_file_setting_is_passed_to_backend(self) -> None:
+        settings = Settings(backend="gigachat", gigachat_auth_key="x",
+                            gigachat_ca_file="C:/certs/root.cer")
+        backend = gen.Generator(settings).pick_backend()
+        self.assertEqual(backend.ca_file, "C:/certs/root.cer")
 
 
 class TestSettingsFile(unittest.TestCase):

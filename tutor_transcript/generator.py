@@ -20,6 +20,7 @@ import html
 import json
 import logging
 import re
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -29,6 +30,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import prompts
+from .config import app_data_dir
+from .prompts import NOTES_REQUIRED, REPORT_REQUIRED
 from .lesson_info import detect_subject, detect_topic, lesson_date
 from .settings import Settings, sanitize_component
 from .transcriber import unique_path
@@ -94,21 +97,33 @@ class OllamaBackend(Backend):
         self.model = model
         self.timeout = timeout
 
-    def is_available(self) -> bool:
+    def check(self) -> str:
+        """Пустая строка — Ollama готова. Иначе — понятная причина по-русски."""
         try:
             with urllib.request.urlopen(f"{self.url}/api/tags", timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-        except Exception:  # noqa: BLE001 - любая ошибка = недоступна
-            return False
-        names = {m.get("name", "") for m in data.get("models", [])}
+        except Exception:  # noqa: BLE001 - любая ошибка = сервер не отвечает
+            return (f"Ollama не отвечает по адресу {self.url}. "
+                    "Запустите программу Ollama (значок в трее) и повторите.")
+        names = [m.get("name", "") for m in data.get("models", [])]
+        if any(n == self.model for n in names):
+            return ""
         base = self.model.split(":")[0]
-        return any(n == self.model or n.split(":")[0] == base for n in names)
+        if any(n.split(":")[0] == base for n in names):
+            return (f"в Ollama есть другая версия модели «{base}», а нужна «{self.model}». "
+                    f"Выполните: ollama pull {self.model}")
+        return (f"модель «{self.model}» не установлена в Ollama. "
+                f"Выполните в командной строке: ollama pull {self.model}")
+
+    def is_available(self) -> bool:
+        return self.check() == ""
 
     def complete(self, system: str, user: str, temperature: float) -> str:
         body = {
             "model": self.model,
             "stream": False,
-            "options": {"temperature": temperature, "num_ctx": 16384},
+            "options": {"temperature": temperature, "num_ctx": 16384,
+                        "num_predict": 8192},
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -144,6 +159,49 @@ class DeepSeekBackend(Backend):
         return data["choices"][0]["message"]["content"]
 
 
+#: Имя файла сертификата Минцифры по умолчанию (в папке данных программы).
+GIGACHAT_CA_NAME = "gigachat_root_ca.crt"
+
+SSL_HINT = (
+    "не удалось проверить сертификат сервера Сбера. Два способа исправить:\n"
+    "1) скачайте сертификат по ссылке из документации Сбера "
+    "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt (вход не нужен), "
+    "сохраните файл как gigachat_root_ca.crt в папку %APPDATA%\\TutorTranscript "
+    "или укажите его в «Настройках» (поле «Сертификат Минцифры»);\n"
+    "2) в «Настройках» включите «Не проверять сертификат GigaChat» (менее безопасно)."
+)
+
+
+def gigachat_ssl_context(ca_file: str = "", insecure: bool = False) -> ssl.SSLContext:
+    """Контекст TLS для GigaChat: стандартная проверка + корень Минцифры.
+
+    Проверка сертификатов не отключается. Корень Минцифры добавляется только
+    в контекст запросов к GigaChat; остальные соединения программы его не знают.
+    """
+    if insecure:
+        log.warning("Проверка сертификата GigaChat отключена пользователем (небезопасно)")
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return context
+    context = ssl.create_default_context()
+    path = Path(ca_file) if ca_file.strip() else app_data_dir() / GIGACHAT_CA_NAME
+    if path.exists():
+        data = path.read_bytes()
+        if b"-----BEGIN" in data:
+            context.load_verify_locations(cadata=data.decode("ascii", "ignore"))
+        else:  # DER (.cer) — подойдёт и такой
+            context.load_verify_locations(cadata=data)
+    return context
+
+
+def _network_error(exc: Exception, service: str) -> GenerationError:
+    text = str(exc)
+    if "CERTIFICATE_VERIFY_FAILED" in text or "certificate" in text.lower():
+        return GenerationError(f"{service}: {SSL_HINT}")
+    return GenerationError(f"нет связи с сервисом {service}: {exc}")
+
+
 class GigaChatBackend(Backend):
     """Опциональный облачный движок GigaChat (Сбер). Работает только с ключом.
 
@@ -156,11 +214,14 @@ class GigaChatBackend(Backend):
     AUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
     CHAT_URL = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
 
-    def __init__(self, auth_key: str, scope: str, model: str, timeout: float = 900.0) -> None:
+    def __init__(self, auth_key: str, scope: str, model: str, timeout: float = 900.0,
+                 ca_file: str = "", insecure: bool = False) -> None:
         self.auth_key = auth_key.strip()
         self.scope = scope.strip() or "GIGACHAT_API_PERS"
         self.model = model.strip() or "GigaChat"
         self.timeout = timeout
+        self.ca_file = ca_file.strip()
+        self.insecure = insecure
         self._token: Optional[str] = None
 
     def _access_token(self) -> str:
@@ -179,13 +240,14 @@ class GigaChatBackend(Backend):
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            context = gigachat_ssl_context(self.ca_file, self.insecure)
+            with urllib.request.urlopen(req, timeout=self.timeout, context=context) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raise GenerationError(
                 f"GigaChat не принял ключ (код {exc.code}) — проверьте ключ и область доступа") from exc
-        except (urllib.error.URLError, OSError) as exc:
-            raise GenerationError(f"нет связи с GigaChat: {exc}") from exc
+        except (urllib.error.URLError, OSError, ssl.SSLError) as exc:
+            raise _network_error(exc, "GigaChat") from exc
         token = payload.get("access_token")
         if not token:
             raise GenerationError("GigaChat не вернул токен доступа")
@@ -204,23 +266,26 @@ class GigaChatBackend(Backend):
             ],
         }
         headers = {"Authorization": f"Bearer {self._access_token()}"}
-        data = _post_json(self.CHAT_URL, body, headers, self.timeout)
+        data = _post_json(self.CHAT_URL, body, headers, self.timeout,
+                          context=gigachat_ssl_context(self.ca_file, self.insecure),
+                          service="GigaChat")
         return data["choices"][0]["message"]["content"]
 
 
-def _post_json(url: str, body: dict, headers: dict, timeout: float) -> dict:
+def _post_json(url: str, body: dict, headers: dict, timeout: float,
+               context: Optional[ssl.SSLContext] = None, service: str = "сервис") -> dict:
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url, data=payload, method="POST",
         headers={"Content-Type": "application/json; charset=utf-8", **headers},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raise GenerationError(f"сервис ответил ошибкой {exc.code}") from exc
-    except (urllib.error.URLError, OSError) as exc:
-        raise GenerationError(f"нет связи с сервисом: {exc}") from exc
+        raise GenerationError(f"{service} ответил ошибкой {exc.code}") from exc
+    except (urllib.error.URLError, OSError, ssl.SSLError) as exc:
+        raise _network_error(exc, service) from exc
     except (ValueError, KeyError, IndexError) as exc:
         raise GenerationError("сервис вернул неожиданный ответ") from exc
 
@@ -295,9 +360,9 @@ def template_notes(transcript: str, meta: LessonMeta, filename: str) -> str:
         f"<header><h1>Конспект по занятию</h1>"
         f"<p>{html.escape(meta.student or 'Ученик')} · {html.escape(meta.grade or '')} · "
         f"{html.escape(meta.subject)} · {html.escape(meta.topic)} · {html.escape(meta.date)}</p></header>"
-        "<div class=\"warn\">Автоматический черновик без языковой модели. "
-        "Запустите Ollama для полноценного конспекта.</div>"
-        f"<section><h2>Материал занятия</h2>{items or '<p>Текст не распознан.</p>'}</section>"
+        "<div class=\"warn\">Черновик: локальная модель не ответила, текст не обработан. "
+        "Этот файл — расшифровка занятия без структуры. Запустите Ollama и создайте материалы заново.</div>"
+        f"<section><h2>Текст занятия (без обработки)</h2>{items or '<p>Текст не распознан.</p>'}</section>"
     )
     return _page("Конспект по занятию", body, filename)
 
@@ -309,13 +374,13 @@ def template_report(transcript: str, meta: LessonMeta, filename: str) -> str:
         f"<header><h1>Отчёт по уроку</h1>"
         f"<p>{html.escape(meta.student or 'Ученик')} · {html.escape(meta.grade or '')} · "
         f"{html.escape(meta.subject)} · {html.escape(meta.date)}</p></header>"
-        "<div class=\"warn\">Автоматический черновик без языковой модели. "
-        "Перед отправкой родителю проверьте и дополните текст.</div>"
-        "<section><h2>1. Что изучили и решили</h2>"
+        "<div class=\"warn\">Черновик: локальная модель не ответила. Разделы ниже заполнит "
+        "репетитор вручную; здесь — текст расшифровки без обработки.</div>"
+        "<section><h2>1. Что изучили / решили</h2>"
         f"{preview or '<p>Текст не распознан.</p>'}</section>"
-        "<section><h2>2. Зачем это нужно</h2><p>Тема закрепляет базовые навыки и готовит к следующим темам.</p></section>"
-        "<section><h2>3. Как справился ученик</h2><p>Оценка будет дополнена репетитором.</p></section>"
-        "<section><h2>4. Как работал на уроке</h2><p>Оценка будет дополнена репетитором.</p></section>"
+        "<section><h2>2. Зачем мы это прошли</h2><p><i>— заполнить вручную —</i></p></section>"
+        "<section><h2>3. Как справился ученик</h2><p><i>— заполнить вручную —</i></p></section>"
+        "<section><h2>4. Как работал на уроке</h2><p><i>— заполнить вручную —</i></p></section>"
     )
     return _page("Отчёт по уроку", body, filename)
 
@@ -358,7 +423,9 @@ class Generator:
         if s.backend == "deepseek" and s.deepseek_api_key.strip():
             return DeepSeekBackend(s.deepseek_api_key, s.deepseek_url, s.deepseek_model)
         if s.backend == "gigachat" and s.gigachat_auth_key.strip():
-            return GigaChatBackend(s.gigachat_auth_key, s.gigachat_scope, s.gigachat_model)
+            return GigaChatBackend(s.gigachat_auth_key, s.gigachat_scope, s.gigachat_model,
+                                   ca_file=s.gigachat_ca_file,
+                                   insecure=s.gigachat_insecure_tls)
         if s.backend == "stub":
             return _TemplateBackend()
         return OllamaBackend(s.ollama_url, s.ollama_model)
@@ -369,11 +436,13 @@ class Generator:
             raise GenerationError("расшифровка пустая — материалы не создаются")
 
         backend = self.pick_backend()
-        if isinstance(backend, OllamaBackend) and not backend.is_available():
-            result.warnings.append(
-                f"Ollama не запущена или нет модели «{backend.model}» — "
-                "создан черновик по шаблону.")
-            backend = _TemplateBackend()
+        if isinstance(backend, OllamaBackend):
+            reason = backend.check()
+            if reason:
+                result.warnings.append(
+                    f"Локальная модель недоступна: {reason} "
+                    "Пока создан черновик по шаблону — без обработки текста.")
+                backend = _TemplateBackend()
         result.backend = backend.name
 
         notes_name, report_name = output_filenames(meta)
@@ -395,14 +464,7 @@ class Generator:
               result: GeneratedFiles) -> Path:
         html_text: Optional[str] = None
         if not isinstance(backend, _TemplateBackend):
-            try:
-                raw = backend.complete(system, user_text, self.settings.temperature)
-                html_text = clean_html(raw)
-                if html_text is None:
-                    result.warnings.append(
-                        f"модель вернула не HTML ({kind}) — использован шаблон")
-            except GenerationError as exc:
-                result.warnings.append(f"{kind}: {exc} — использован шаблон")
+            html_text = self._ask_model(backend, kind, system, user_text, result)
         if html_text is None:
             builder = template_notes if kind == NOTES_KIND else template_report
             html_text = builder(transcript, meta, filename)
@@ -412,6 +474,47 @@ class Generator:
         path.write_text(html_text, encoding="utf-8")
         log.info("сохранён файл: %s", path)
         return path
+
+
+    def _ask_model(self, backend: Backend, kind: str, system: str, user_text: str,
+                   result: GeneratedFiles) -> Optional[str]:
+        """Просит модель, проверяет разделы; при нехватке повторяет запрос один раз."""
+        required = REPORT_REQUIRED if kind == REPORT_KIND else NOTES_REQUIRED
+        best: Optional[str] = None
+        missing: list[str] = []
+        for attempt in (1, 2):
+            text = user_text
+            if attempt == 2:
+                hint = ", ".join(f"«{m}»" for m in missing)
+                text += ("\n\nВНИМАНИЕ: в прошлом ответе не хватало разделов: "
+                         f"{hint}. Обязательно добавь их, с этими заголовками.")
+                self._say(f"Дописываю разделы ({kind}): не хватало {len(missing)}…")
+            try:
+                raw = backend.complete(system, text, self.settings.temperature)
+            except GenerationError as exc:
+                result.warnings.append(f"{kind}: {exc} — использован шаблон")
+                return None
+            candidate = clean_html(raw)
+            if candidate is None:
+                missing = list(required)
+                continue
+            best = candidate
+            missing = missing_sections(candidate, required)
+            if not missing:
+                return best
+        if best is not None:
+            result.warnings.append(
+                f"{kind}: модель не добавила разделы {', '.join(missing)} — "
+                "проверьте файл перед отправкой.")
+        else:
+            result.warnings.append(f"{kind}: модель вернула не HTML — использован шаблон")
+        return best
+
+
+def missing_sections(html_text: str, required: tuple) -> list[str]:
+    """Какие из обязательных разделов не найдены в HTML (сравнение без регистра)."""
+    lowered = html_text.lower()
+    return [item for item in required if item.lower() not in lowered]
 
 
 class _TemplateBackend(Backend):

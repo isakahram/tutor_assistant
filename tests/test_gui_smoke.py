@@ -148,6 +148,7 @@ def _install_stubs() -> None:
     filedialog = types.ModuleType("tkinter.filedialog")
     filedialog.askdirectory = lambda **kwargs: ""
     filedialog.asksaveasfilename = lambda **kwargs: ""
+    filedialog.askopenfilename = lambda **kwargs: ""
     tk.filedialog = filedialog
 
     messagebox = types.ModuleType("tkinter.messagebox")
@@ -394,7 +395,7 @@ class TestScenario(BaseGuiTest):
         self.app.on_stop()
         self.wait_done(lambda: self.app.notes_button.cget("state") == "normal")
         self.assertTrue(self.app.last_notes.exists())
-        self.assertIn("черновик", self.app.last_notes.read_text(encoding="utf-8"))
+        self.assertIn("Черновик", self.app.last_notes.read_text(encoding="utf-8"))
 
     def test_transcription_error_keeps_ui_alive(self) -> None:
         _FakeTranscriber.fail_with = "модель не загрузилась"
@@ -433,6 +434,17 @@ class TestScenario(BaseGuiTest):
         self.app._on_close()
         self.assertTrue(self.app._closing)
         self.assertFalse(self.app.controller.is_recording)
+
+
+class TestSettingsFormGigaChat(unittest.TestCase):
+    def test_insecure_flag_and_ca_file_are_saved(self) -> None:
+        form = {"backend": "GigaChat (облако Сбера, нужен свой ключ)",
+                "gigachat_ca_file": " C:/certs/root.crt ",
+                "gigachat_insecure_tls": True}
+        new = gui.settings_from_form(Settings(), form)
+        self.assertEqual(new.backend, "gigachat")
+        self.assertEqual(new.gigachat_ca_file, "C:/certs/root.crt")
+        self.assertTrue(new.gigachat_insecure_tls)
 
 
 class TestSettingsForm(unittest.TestCase):
