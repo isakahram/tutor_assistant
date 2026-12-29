@@ -81,6 +81,7 @@ def settings_from_form(base: Settings, form: dict) -> Settings:
         "gigachat_auth_key": str(form.get("gigachat_auth_key", "")).strip(),
         "backend": backend if backend in BACKENDS else base.backend,
         "gigachat_ca_file": str(form.get("gigachat_ca_file", "")).strip(),
+        "gigachat_insecure_tls": bool(form.get("gigachat_insecure_tls", False)),
         "generate_materials": bool(form.get("generate_materials", True)),
     })
     return Settings(**data)
@@ -562,9 +563,15 @@ class App(ctk.CTk):
             "gigachat_auth_key", current.gigachat_auth_key, paste=True)
         row("Сертификат Минцифры для GigaChat (пусто = gigachat_root_ca.crt в папке программы)",
             "gigachat_ca_file", current.gigachat_ca_file, browse=True)
+        insecure = ctk.CTkCheckBox(win, text="Не проверять сертификат GigaChat (менее безопасно)")
+        if current.gigachat_insecure_tls:
+            insecure.select()
+        insecure.pack(anchor="w", padx=24, pady=(10, 0))
+        fields["gigachat_insecure_tls"] = insecure
 
         def save() -> None:
             form = {key: widget.get() for key, widget in fields.items()}
+            form["gigachat_insecure_tls"] = bool(insecure.get())
             form["generate_materials"] = True
             new_settings = settings_from_form(current, form)
             try:

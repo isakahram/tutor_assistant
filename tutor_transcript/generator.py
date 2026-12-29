@@ -163,19 +163,27 @@ class DeepSeekBackend(Backend):
 GIGACHAT_CA_NAME = "gigachat_root_ca.crt"
 
 SSL_HINT = (
-    "не удалось проверить сертификат сервера Сбера. Скачайте корневой сертификат "
-    "«Russian Trusted Root CA» с Госуслуг (раздел «Сертификаты Минцифры»), сохраните его "
-    "как gigachat_root_ca.crt в папке %APPDATA%\\TutorTranscript или укажите файл "
-    "в «Настройках» (поле «Сертификат Минцифры»)."
+    "не удалось проверить сертификат сервера Сбера. Два способа исправить:\n"
+    "1) скачайте сертификат по ссылке из документации Сбера "
+    "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt (вход не нужен), "
+    "сохраните файл как gigachat_root_ca.crt в папку %APPDATA%\\TutorTranscript "
+    "или укажите его в «Настройках» (поле «Сертификат Минцифры»);\n"
+    "2) в «Настройках» включите «Не проверять сертификат GigaChat» (менее безопасно)."
 )
 
 
-def gigachat_ssl_context(ca_file: str = "") -> ssl.SSLContext:
+def gigachat_ssl_context(ca_file: str = "", insecure: bool = False) -> ssl.SSLContext:
     """Контекст TLS для GigaChat: стандартная проверка + корень Минцифры.
 
     Проверка сертификатов не отключается. Корень Минцифры добавляется только
     в контекст запросов к GigaChat; остальные соединения программы его не знают.
     """
+    if insecure:
+        log.warning("Проверка сертификата GigaChat отключена пользователем (небезопасно)")
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return context
     context = ssl.create_default_context()
     path = Path(ca_file) if ca_file.strip() else app_data_dir() / GIGACHAT_CA_NAME
     if path.exists():
@@ -207,12 +215,13 @@ class GigaChatBackend(Backend):
     CHAT_URL = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
 
     def __init__(self, auth_key: str, scope: str, model: str, timeout: float = 900.0,
-                 ca_file: str = "") -> None:
+                 ca_file: str = "", insecure: bool = False) -> None:
         self.auth_key = auth_key.strip()
         self.scope = scope.strip() or "GIGACHAT_API_PERS"
         self.model = model.strip() or "GigaChat"
         self.timeout = timeout
         self.ca_file = ca_file.strip()
+        self.insecure = insecure
         self._token: Optional[str] = None
 
     def _access_token(self) -> str:
@@ -231,7 +240,7 @@ class GigaChatBackend(Backend):
             },
         )
         try:
-            context = gigachat_ssl_context(self.ca_file)
+            context = gigachat_ssl_context(self.ca_file, self.insecure)
             with urllib.request.urlopen(req, timeout=self.timeout, context=context) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
@@ -258,7 +267,8 @@ class GigaChatBackend(Backend):
         }
         headers = {"Authorization": f"Bearer {self._access_token()}"}
         data = _post_json(self.CHAT_URL, body, headers, self.timeout,
-                          context=gigachat_ssl_context(self.ca_file), service="GigaChat")
+                          context=gigachat_ssl_context(self.ca_file, self.insecure),
+                          service="GigaChat")
         return data["choices"][0]["message"]["content"]
 
 
@@ -414,7 +424,8 @@ class Generator:
             return DeepSeekBackend(s.deepseek_api_key, s.deepseek_url, s.deepseek_model)
         if s.backend == "gigachat" and s.gigachat_auth_key.strip():
             return GigaChatBackend(s.gigachat_auth_key, s.gigachat_scope, s.gigachat_model,
-                                   ca_file=s.gigachat_ca_file)
+                                   ca_file=s.gigachat_ca_file,
+                                   insecure=s.gigachat_insecure_tls)
         if s.backend == "stub":
             return _TemplateBackend()
         return OllamaBackend(s.ollama_url, s.ollama_model)

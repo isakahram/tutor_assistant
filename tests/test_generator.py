@@ -260,6 +260,15 @@ class TestGigaChatCertificate(unittest.TestCase):
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(context.check_hostname)
 
+    def test_insecure_option_disables_verification_only_when_set(self) -> None:
+        import ssl
+
+        ctx = gen.gigachat_ssl_context("", insecure=True)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_NONE)
+        self.assertFalse(ctx.check_hostname)
+        strict = gen.gigachat_ssl_context("", insecure=False)
+        self.assertEqual(strict.verify_mode, ssl.CERT_REQUIRED)
+
     def test_ca_file_setting_is_passed_to_backend(self) -> None:
         settings = Settings(backend="gigachat", gigachat_auth_key="x",
                             gigachat_ca_file="C:/certs/root.cer")

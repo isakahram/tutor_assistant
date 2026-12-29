@@ -436,6 +436,17 @@ class TestScenario(BaseGuiTest):
         self.assertFalse(self.app.controller.is_recording)
 
 
+class TestSettingsFormGigaChat(unittest.TestCase):
+    def test_insecure_flag_and_ca_file_are_saved(self) -> None:
+        form = {"backend": "GigaChat (облако Сбера, нужен свой ключ)",
+                "gigachat_ca_file": " C:/certs/root.crt ",
+                "gigachat_insecure_tls": True}
+        new = gui.settings_from_form(Settings(), form)
+        self.assertEqual(new.backend, "gigachat")
+        self.assertEqual(new.gigachat_ca_file, "C:/certs/root.crt")
+        self.assertTrue(new.gigachat_insecure_tls)
+
+
 class TestSettingsForm(unittest.TestCase):
     def test_form_values_are_copied(self) -> None:
         base = Settings()
