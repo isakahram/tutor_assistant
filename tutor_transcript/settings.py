@@ -38,6 +38,9 @@ class Settings:
     gigachat_auth_key: str = ""     # Authorization key из личного кабинета GigaChat
     gigachat_scope: str = "GIGACHAT_API_PERS"
     gigachat_model: str = "GigaChat"
+    #: Файл корневого сертификата Минцифры (скачивается с Госуслуг). Пусто = искать
+    #: рядом с данными программы (gigachat_root_ca.crt).
+    gigachat_ca_file: str = ""
 
     # --- данные ученика (предмет, тему и дату программа определяет сама) ---
     student_name: str = ""

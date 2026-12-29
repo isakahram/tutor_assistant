@@ -235,6 +235,38 @@ class TestSectionCheck(unittest.TestCase):
         self.assertIn("не отвечает", dead.check())
 
 
+class TestGigaChatCertificate(unittest.TestCase):
+    """GigaChat не должен падать молча: сертификат Минцифры и понятное сообщение."""
+
+    def test_ssl_failure_gives_actionable_message(self) -> None:
+        import ssl
+        import urllib.error
+        from unittest import mock
+
+        error = urllib.error.URLError(
+            ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed"))
+        backend = gen.GigaChatBackend("key", "GIGACHAT_API_PERS", "GigaChat")
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(gen.GenerationError) as ctx:
+                backend.complete("sys", "user", 0.3)
+        self.assertIn("Минцифры", str(ctx.exception))
+        self.assertIn("gigachat_root_ca.crt", str(ctx.exception))
+
+    def test_context_without_ca_file_is_default_and_verifying(self) -> None:
+        import ssl
+
+        context = gen.gigachat_ssl_context(str(Path(tempfile.mkdtemp()) / "none.crt"))
+        self.assertIsInstance(context, ssl.SSLContext)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
+    def test_ca_file_setting_is_passed_to_backend(self) -> None:
+        settings = Settings(backend="gigachat", gigachat_auth_key="x",
+                            gigachat_ca_file="C:/certs/root.cer")
+        backend = gen.Generator(settings).pick_backend()
+        self.assertEqual(backend.ca_file, "C:/certs/root.cer")
+
+
 class TestSettingsFile(unittest.TestCase):
     def test_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

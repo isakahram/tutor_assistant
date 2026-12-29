@@ -148,6 +148,7 @@ def _install_stubs() -> None:
     filedialog = types.ModuleType("tkinter.filedialog")
     filedialog.askdirectory = lambda **kwargs: ""
     filedialog.asksaveasfilename = lambda **kwargs: ""
+    filedialog.askopenfilename = lambda **kwargs: ""
     tk.filedialog = filedialog
 
     messagebox = types.ModuleType("tkinter.messagebox")

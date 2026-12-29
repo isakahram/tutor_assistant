@@ -80,6 +80,7 @@ def settings_from_form(base: Settings, form: dict) -> Settings:
         "deepseek_api_key": str(form.get("deepseek_api_key", "")).strip(),
         "gigachat_auth_key": str(form.get("gigachat_auth_key", "")).strip(),
         "backend": backend if backend in BACKENDS else base.backend,
+        "gigachat_ca_file": str(form.get("gigachat_ca_file", "")).strip(),
         "generate_materials": bool(form.get("generate_materials", True)),
     })
     return Settings(**data)
@@ -508,7 +509,7 @@ class App(ctk.CTk):
         current = self.settings
         fields: dict = {}
 
-        def row(label: str, key: str, value: str, paste: bool = False):
+        def row(label: str, key: str, value: str, paste: bool = False, browse: bool = False):
             """Поле ввода; для ключей — кнопка «Вставить» из буфера обмена."""
             ctk.CTkLabel(win, text=label, anchor="w").pack(fill="x", padx=24, pady=(10, 0))
             line = ctk.CTkFrame(win, fg_color="transparent")
@@ -516,6 +517,16 @@ class App(ctk.CTk):
             entry = ctk.CTkEntry(line)
             entry.insert(0, value)
             entry.pack(side="left", fill="x", expand=True)
+            if browse:
+                def choose_file(target=entry) -> None:
+                    chosen = filedialog.askopenfilename(
+                        parent=win, title="Файл сертификата Минцифры",
+                        filetypes=[("Сертификат", "*.crt *.cer *.pem"), ("Все файлы", "*.*")])
+                    if chosen:
+                        target.delete(0, "end")
+                        target.insert(0, chosen)
+                ctk.CTkButton(line, text="Выбрать…", width=90,
+                              command=choose_file).pack(side="left", padx=(8, 0))
             if paste:
                 def paste_here(target=entry) -> None:
                     try:
@@ -549,6 +560,8 @@ class App(ctk.CTk):
             "deepseek_api_key", current.deepseek_api_key, paste=True)
         row("Ключ GigaChat (необязательно, Authorization key из кабинета Сбера)",
             "gigachat_auth_key", current.gigachat_auth_key, paste=True)
+        row("Сертификат Минцифры для GigaChat (пусто = gigachat_root_ca.crt в папке программы)",
+            "gigachat_ca_file", current.gigachat_ca_file, browse=True)
 
         def save() -> None:
             form = {key: widget.get() for key, widget in fields.items()}
@@ -568,8 +581,8 @@ class App(ctk.CTk):
                       hover_color=SUCCESS_HOVER, command=save).pack(
             fill="x", padx=24, pady=(18, 8))
         ctk.CTkLabel(
-            win, text="Всё работает локально. Облако используется только\n"
-                      "если выбран DeepSeek и введён ключ.",
+            win, text="Всё работает локально. Облако (DeepSeek или GigaChat)\n"
+                      "используется только если выбран этот движок и введён ключ.",
             font=ctk.CTkFont(size=11), text_color=MUTED,
         ).pack(pady=(4, 0))
 
@@ -629,6 +642,12 @@ class App(ctk.CTk):
             self.report_button.configure(state="normal")
             for warning in files.warnings:
                 self._log_now("Внимание: " + warning)
+            fallback = [w for w in files.warnings if "шаблон" in w or "недоступна" in w]
+            if fallback:
+                messagebox.showwarning(
+                    "Материалы созданы по шаблону",
+                    "Языковая модель не использована, файлы — черновики:\n\n"
+                    + "\n".join(fallback), parent=self)
             self._log_now(f"Конспект: {files.notes_path.name}")
             self._log_now(f"Отчёт: {files.report_path.name}")
         elif kind == "materials_error":

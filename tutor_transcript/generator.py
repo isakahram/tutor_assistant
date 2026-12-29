@@ -20,6 +20,7 @@ import html
 import json
 import logging
 import re
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import prompts
+from .config import app_data_dir
 from .prompts import NOTES_REQUIRED, REPORT_REQUIRED
 from .lesson_info import detect_subject, detect_topic, lesson_date
 from .settings import Settings, sanitize_component
@@ -157,6 +159,41 @@ class DeepSeekBackend(Backend):
         return data["choices"][0]["message"]["content"]
 
 
+#: Имя файла сертификата Минцифры по умолчанию (в папке данных программы).
+GIGACHAT_CA_NAME = "gigachat_root_ca.crt"
+
+SSL_HINT = (
+    "не удалось проверить сертификат сервера Сбера. Скачайте корневой сертификат "
+    "«Russian Trusted Root CA» с Госуслуг (раздел «Сертификаты Минцифры»), сохраните его "
+    "как gigachat_root_ca.crt в папке %APPDATA%\\TutorTranscript или укажите файл "
+    "в «Настройках» (поле «Сертификат Минцифры»)."
+)
+
+
+def gigachat_ssl_context(ca_file: str = "") -> ssl.SSLContext:
+    """Контекст TLS для GigaChat: стандартная проверка + корень Минцифры.
+
+    Проверка сертификатов не отключается. Корень Минцифры добавляется только
+    в контекст запросов к GigaChat; остальные соединения программы его не знают.
+    """
+    context = ssl.create_default_context()
+    path = Path(ca_file) if ca_file.strip() else app_data_dir() / GIGACHAT_CA_NAME
+    if path.exists():
+        data = path.read_bytes()
+        if b"-----BEGIN" in data:
+            context.load_verify_locations(cadata=data.decode("ascii", "ignore"))
+        else:  # DER (.cer) — подойдёт и такой
+            context.load_verify_locations(cadata=data)
+    return context
+
+
+def _network_error(exc: Exception, service: str) -> GenerationError:
+    text = str(exc)
+    if "CERTIFICATE_VERIFY_FAILED" in text or "certificate" in text.lower():
+        return GenerationError(f"{service}: {SSL_HINT}")
+    return GenerationError(f"нет связи с сервисом {service}: {exc}")
+
+
 class GigaChatBackend(Backend):
     """Опциональный облачный движок GigaChat (Сбер). Работает только с ключом.
 
@@ -169,11 +206,13 @@ class GigaChatBackend(Backend):
     AUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
     CHAT_URL = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
 
-    def __init__(self, auth_key: str, scope: str, model: str, timeout: float = 900.0) -> None:
+    def __init__(self, auth_key: str, scope: str, model: str, timeout: float = 900.0,
+                 ca_file: str = "") -> None:
         self.auth_key = auth_key.strip()
         self.scope = scope.strip() or "GIGACHAT_API_PERS"
         self.model = model.strip() or "GigaChat"
         self.timeout = timeout
+        self.ca_file = ca_file.strip()
         self._token: Optional[str] = None
 
     def _access_token(self) -> str:
@@ -192,13 +231,14 @@ class GigaChatBackend(Backend):
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            context = gigachat_ssl_context(self.ca_file)
+            with urllib.request.urlopen(req, timeout=self.timeout, context=context) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raise GenerationError(
                 f"GigaChat не принял ключ (код {exc.code}) — проверьте ключ и область доступа") from exc
-        except (urllib.error.URLError, OSError) as exc:
-            raise GenerationError(f"нет связи с GigaChat: {exc}") from exc
+        except (urllib.error.URLError, OSError, ssl.SSLError) as exc:
+            raise _network_error(exc, "GigaChat") from exc
         token = payload.get("access_token")
         if not token:
             raise GenerationError("GigaChat не вернул токен доступа")
@@ -217,23 +257,25 @@ class GigaChatBackend(Backend):
             ],
         }
         headers = {"Authorization": f"Bearer {self._access_token()}"}
-        data = _post_json(self.CHAT_URL, body, headers, self.timeout)
+        data = _post_json(self.CHAT_URL, body, headers, self.timeout,
+                          context=gigachat_ssl_context(self.ca_file), service="GigaChat")
         return data["choices"][0]["message"]["content"]
 
 
-def _post_json(url: str, body: dict, headers: dict, timeout: float) -> dict:
+def _post_json(url: str, body: dict, headers: dict, timeout: float,
+               context: Optional[ssl.SSLContext] = None, service: str = "сервис") -> dict:
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url, data=payload, method="POST",
         headers={"Content-Type": "application/json; charset=utf-8", **headers},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raise GenerationError(f"сервис ответил ошибкой {exc.code}") from exc
-    except (urllib.error.URLError, OSError) as exc:
-        raise GenerationError(f"нет связи с сервисом: {exc}") from exc
+        raise GenerationError(f"{service} ответил ошибкой {exc.code}") from exc
+    except (urllib.error.URLError, OSError, ssl.SSLError) as exc:
+        raise _network_error(exc, service) from exc
     except (ValueError, KeyError, IndexError) as exc:
         raise GenerationError("сервис вернул неожиданный ответ") from exc
 
@@ -371,7 +413,8 @@ class Generator:
         if s.backend == "deepseek" and s.deepseek_api_key.strip():
             return DeepSeekBackend(s.deepseek_api_key, s.deepseek_url, s.deepseek_model)
         if s.backend == "gigachat" and s.gigachat_auth_key.strip():
-            return GigaChatBackend(s.gigachat_auth_key, s.gigachat_scope, s.gigachat_model)
+            return GigaChatBackend(s.gigachat_auth_key, s.gigachat_scope, s.gigachat_model,
+                                   ca_file=s.gigachat_ca_file)
         if s.backend == "stub":
             return _TemplateBackend()
         return OllamaBackend(s.ollama_url, s.ollama_model)
