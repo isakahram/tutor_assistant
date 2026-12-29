@@ -20,9 +20,6 @@ from typing import Optional
 from . import prompts
 from .config import settings_path
 
-#: Варианты предмета (для выпадающего списка в настройках).
-SUBJECTS: list[str] = ["Математика", "Информатика", "Программирование"]
-
 #: Допустимые бэкенды генерации.
 BACKENDS: list[str] = ["ollama", "deepseek", "gigachat", "stub"]
 
@@ -42,12 +39,9 @@ class Settings:
     gigachat_scope: str = "GIGACHAT_API_PERS"
     gigachat_model: str = "GigaChat"
 
-    # --- данные ученика/урока (подставляются в промпты) ---
+    # --- данные ученика (предмет, тему и дату программа определяет сама) ---
     student_name: str = ""
     student_grade: str = ""
-    student_subject: str = "Математика"
-    student_topic: str = ""
-    student_date: str = ""          # пусто = сегодняшняя дата
 
     # --- параметры генерации ---
     temperature: float = 0.35

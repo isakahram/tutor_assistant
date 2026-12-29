@@ -252,9 +252,7 @@ class BaseGuiTest(unittest.TestCase):
         gui.output_dir = lambda: self.out
         # настройки — в памяти: без чтения/записи реального settings.json,
         # шаблонный движок — без сети и без языковой модели
-        self.settings = Settings(backend="stub", student_name="Егор",
-                                 student_grade="11", student_subject="Математика",
-                                 student_topic="Стереометрия", student_date="28.12.2026")
+        self.settings = Settings(backend="stub", student_name="Егор", student_grade="11")
         gui.load_settings = lambda *a, **k: self.settings
         gui.save_settings = lambda settings, *a, **k: None
         _FakeTranscriber.calls = []
@@ -441,12 +439,11 @@ class TestSettingsForm(unittest.TestCase):
     def test_form_values_are_copied(self) -> None:
         base = Settings()
         form = {"student_name": "  Егор ", "student_grade": "11",
-                "student_subject": "Информатика", "student_topic": "Графы",
-                "student_date": "", "backend": "Только шаблон (без языковой модели)",
+                "backend": "Только шаблон (без языковой модели)",
                 "ollama_model": "", "deepseek_api_key": "", "generate_materials": True}
         new = gui.settings_from_form(base, form)
         self.assertEqual(new.student_name, "Егор")
-        self.assertEqual(new.student_subject, "Информатика")
+        self.assertFalse(hasattr(new, "student_subject"))
         self.assertEqual(new.backend, "stub")
         self.assertEqual(new.ollama_model, base.ollama_model)  # пустое — не затираем
 

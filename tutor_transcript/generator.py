@@ -24,11 +24,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import date as date_cls
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
 from . import prompts
+from .lesson_info import detect_subject, detect_topic, lesson_date
 from .settings import Settings, sanitize_component
 from .transcriber import unique_path
 
@@ -54,13 +55,15 @@ class LessonMeta:
     duration: str = ""
 
     @classmethod
-    def from_settings(cls, settings: Settings, duration: str = "") -> "LessonMeta":
+    def from_lesson(cls, settings: Settings, transcript: str,
+                    when: Optional[datetime], duration: str = "") -> "LessonMeta":
+        """Имя и класс — из настроек; предмет, тема и дата — из занятия."""
         return cls(
             student=settings.student_name.strip(),
             grade=settings.student_grade.strip(),
-            subject=settings.student_subject.strip(),
-            topic=settings.student_topic.strip(),
-            date=settings.student_date.strip() or date_cls.today().strftime("%d.%m.%Y"),
+            subject=detect_subject(transcript),
+            topic=detect_topic(transcript),
+            date=lesson_date(when),
             duration=duration,
         )
 
