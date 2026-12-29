@@ -36,6 +36,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional
 
+import numpy as np
+
 from .audio_sink import read_wav_mono
 from .config import (
     BATCH_SIZE,
@@ -48,6 +50,40 @@ from .config import (
 )
 
 log = logging.getLogger(__name__)
+
+#: Пик ниже этого значения (≈ -54 дБ) — запись беззвучная: речи в ней нет.
+SILENCE_PEAK = 0.002
+#: Тихую, но не пустую запись поднимаем до этого пика перед распознаванием.
+TARGET_PEAK = 0.9
+
+NO_SPEECH_MESSAGE = (
+    "Речь не распознана: в записи нет разборчивого голоса. "
+    "Проверьте микрофон и громкость системного звука."
+)
+
+
+def measure_peak(audio: np.ndarray) -> float:
+    """Максимальная амплитуда записи (0..1)."""
+    return float(np.max(np.abs(audio))) if audio.size else 0.0
+
+
+def silent_message(peak: float) -> str:
+    """Понятное объяснение, когда звук в записи почти не записался."""
+    level = 20 * np.log10(max(peak, 1e-6))
+    return (
+        f"Запись почти беззвучная (уровень около {level:.0f} дБ), распознавать нечего. "
+        "Звук не попал в запись: проверьте, что в Windows выбран нужный микрофон, "
+        "а звук собеседника идёт через динамики или наушники, которые программа пишет."
+    )
+
+
+def normalize_quiet(audio: np.ndarray) -> np.ndarray:
+    """Поднимает тихую речь до TARGET_PEAK. Громкую запись не трогает."""
+    peak = measure_peak(audio)
+    if peak <= 0.0 or peak >= 0.5:
+        return audio
+    gain = TARGET_PEAK / peak
+    return np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
 
 #: Ширина строки в итоговом тексте (чтобы файл было удобно читать).
 WRAP_WIDTH = 110
@@ -349,27 +385,48 @@ class Transcriber:
             raise TranscriptionError(
                 "Запись слишком короткая (меньше секунды) — распознавать нечего."
             )
+        if audio is not None:
+            peak = measure_peak(audio)
+            log.info("Уровень записи: пик %.4f", peak)
+            if peak < SILENCE_PEAK:
+                raise TranscriptionError(silent_message(peak))
 
         pipeline = load_model(on_status=self._status)
         self._status("Распознаю…")
 
-        source = path if audio is None else audio
+        source = normalize_quiet(audio) if audio is not None else path
+        text, total = self._decode(pipeline, source, total, vad=True)
+        if not text.strip() and audio is not None:
+            # фильтр пауз мог выбросить тихую речь — повторяем без него
+            self._status("Повторяю распознавание без фильтра пауз…")
+            text, total = self._decode(pipeline, source, total, vad=False)
+        if not text.strip():
+            raise TranscriptionError(NO_SPEECH_MESSAGE)
+        self._emit(message="Готово.")
+        return text
+
+    def _decode(self, pipeline, source, total: float, vad: bool) -> tuple:
+        """Один проход модели: возвращает (текст, длительность)."""
+        options = dict(
+            language=LANGUAGE,
+            task="transcribe",
+            batch_size=BATCH_SIZE,
+            chunk_length=CHUNK_SECONDS,
+            beam_size=1,                 # жадный поиск — быстрее всего
+            best_of=1,
+            temperature=0.0,             # без перебора вариантов
+            without_timestamps=True,     # не нужны метки времени
+            condition_on_previous_text=False,  # не тянем контекст между чанками
+            initial_prompt=INITIAL_PROMPT,
+        )
+        if vad:
+            # вырезаем паузы: меньше чанков — быстрее
+            options.update(vad_filter=True,
+                           vad_parameters={"min_silence_duration_ms": 500})
+        else:
+            options.update(vad_filter=False)
         try:
-            segments, info = pipeline.transcribe(
-                source,
-                language=LANGUAGE,
-                task="transcribe",
-                batch_size=BATCH_SIZE,
-                chunk_length=CHUNK_SECONDS,
-                beam_size=1,                 # жадный поиск — быстрее всего
-                best_of=1,
-                temperature=0.0,             # без перебора вариантов
-                without_timestamps=True,     # не нужны метки времени
-                condition_on_previous_text=False,  # не тянем контекст между чанками
-                initial_prompt=INITIAL_PROMPT,
-                vad_filter=True,             # вырезаем паузы: меньше чанков — быстрее
-                vad_parameters={"min_silence_duration_ms": 500},
-            )
+            segments, info = pipeline.transcribe(source, **options)
         except Exception as exc:  # noqa: BLE001
             raise TranscriptionError(f"Ошибка распознавания: {exc}") from exc
 
@@ -389,15 +446,7 @@ class Transcriber:
                 f"Распознано {format_hms(done)} из {format_hms(total)}"
                 + (f" (×{speed:.0f} к реальному времени)" if speed else "")
             )
-
-        text = join_segments(pieces)
-        if not text.strip():
-            raise TranscriptionError(
-                "Речь не распознана: в записи нет разборчивого голоса. "
-                "Проверьте микрофон и громкость системного звука."
-            )
-        self._emit(message="Готово.")
-        return text
+        return join_segments(pieces), total
 
     # ------------------------------------------------------------------ #
     def transcribe_and_save(self, wav_path: str | Path, directory: Path,
