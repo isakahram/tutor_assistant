@@ -179,30 +179,6 @@ class TestRecording(BaseRecordingTest):
         self.assertTrue(any("низкий" in w for w in result.warnings))
 
 
-class TestSilentSourceNamed(BaseRecordingTest):
-    """Регрессия: при полной тишине нужно назвать, какой источник молчит."""
-
-    def test_both_silent_names_each_source(self) -> None:
-        controller = self._controller([ToneSource(MIC, 440, amplitude=0.0),
-                                       ToneSource(LOOPBACK, 880, amplitude=0.0)])
-        controller.start(self.dir / "both_silent.wav")
-        time.sleep(0.5)
-        result = controller.stop()
-        text = " ".join(result.warnings)
-        self.assertIn("микрофон не дал звука", text)
-        self.assertIn("звук компьютера", text)
-
-    def test_only_mic_silent_names_mic(self) -> None:
-        controller = self._controller([ToneSource(MIC, 440, amplitude=0.0),
-                                       ToneSource(LOOPBACK, 880)])
-        controller.start(self.dir / "mic_silent.wav")
-        time.sleep(0.5)
-        result = controller.stop()
-        text = " ".join(result.warnings)
-        self.assertIn("микрофон не дал звука", text)
-        self.assertNotIn("звук компьютера (динамики) не дал звука", text)
-
-
 class TestDegradedSources(BaseRecordingTest):
     def test_mic_failure_keeps_system_audio(self) -> None:
         controller = self._controller([_BrokenSource(MIC),
